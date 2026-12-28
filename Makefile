@@ -68,6 +68,10 @@ PW_LIBS       := $(if $(filter 1,$(HAVE_PIPEWIRE)),$(shell pkg-config --libs lib
 HAVE_ZLIB    := $(shell pkg-config --exists zlib && echo 1 || echo 0)
 HAVE_LIBJPEG := $(shell pkg-config --exists libjpeg && echo 1 || echo 0)
 HAVE_OPENSSL := $(shell pkg-config --exists openssl && echo 1 || echo 0)
+HAVE_FREERDP3 := $(shell pkg-config --exists freerdp3 freerdp-client3 winpr3 && echo 1 || echo 0)
+
+FREERDP_CFLAGS := $(if $(filter 1,$(HAVE_FREERDP3)),$(shell pkg-config --cflags freerdp3 freerdp-client3 winpr3),)
+FREERDP_LIBS   := $(if $(filter 1,$(HAVE_FREERDP3)),$(shell pkg-config --libs freerdp3 freerdp-client3 winpr3),)
 
 VNC_CFLAGS := \
 	$(if $(filter 1,$(HAVE_ZLIB)),-DHAVE_ZLIB $(shell pkg-config --cflags zlib),) \
@@ -91,6 +95,12 @@ PANOVNC_LIB_SRCS := \
 PANOVNC_MAIN_OBJ := $(OBJDIR)/src/panovnc/main.o
 PANOVNC_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOVNC_LIB_SRCS))
 
+PANORDP_LIB_SRCS := \
+	src/panordp/keymap.c \
+	src/panordp/util.c
+PANORDP_MAIN_OBJ := $(OBJDIR)/src/panordp/main.o
+PANORDP_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANORDP_LIB_SRCS))
+
 LIBTNP_OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(LIBTNP_SRCS))
 PANOD_OBJS    := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOD_SRCS))
 PANOTEST_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOTEST_SRCS))
@@ -105,6 +115,7 @@ TEST_VDC_OBJ    := $(OBJDIR)/tests/test_vdc.o
 TEST_USB_OBJ    := $(OBJDIR)/tests/test_usb.o
 TEST_AUDIO_OBJ  := $(OBJDIR)/tests/test_audio.o
 TEST_VNC_OBJ    := $(OBJDIR)/tests/test_vnc.o
+TEST_RDP_OBJ    := $(OBJDIR)/tests/test_rdp.o
 PANOD_LIB_OBJS  := $(filter-out $(OBJDIR)/src/panod/main.o,$(PANOD_OBJS))
 
 LIBTNP         := $(BUILD)/libtnp.a
@@ -114,6 +125,7 @@ PANOSIM        := $(BUILD)/panosim
 XPANO          := $(BUILD)/Xpano
 PANO_AUDIO     := $(BUILD)/pano-audio
 PANOVNC        := $(BUILD)/panovnc
+PANORDP        := $(BUILD)/panordp
 PANO_DRV       := $(BUILD)/xorg/drivers/pano_drv.so
 PANO_INPUT_DRV := $(BUILD)/xorg/input/panoinput_drv.so
 TEST_CODEC     := $(BUILD)/test_codec
@@ -122,10 +134,11 @@ TEST_VDC       := $(BUILD)/test_vdc
 TEST_USB       := $(BUILD)/test_usb
 TEST_AUDIO     := $(BUILD)/test_audio
 TEST_VNC       := $(BUILD)/test_vnc
+TEST_RDP       := $(BUILD)/test_rdp
 
 .PHONY: all test install clean
 
-all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANOVNC) $(PANO_DRV) $(PANO_INPUT_DRV) $(if $(filter 1,$(HAVE_PIPEWIRE)),$(PANO_AUDIO),)
+all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANOVNC) $(PANO_DRV) $(PANO_INPUT_DRV) $(if $(filter 1,$(HAVE_PIPEWIRE)),$(PANO_AUDIO),) $(if $(filter 1,$(HAVE_FREERDP3)),$(PANORDP),)
 
 $(LIBTNP): $(LIBTNP_OBJS)
 	@mkdir -p $(dir $@)
@@ -211,19 +224,36 @@ $(TEST_VNC): $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) -lm
 
+$(PANORDP_MAIN_OBJ): src/panordp/main.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -pthread -Wno-deprecated-declarations $(FREERDP_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANORDP): $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(FREERDP_LIBS)
+
+$(TEST_RDP_OBJ): tests/test_rdp.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(TEST_RDP): $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LDLIBS)
+
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 -include $(shell find $(OBJDIR) -name '*.d' 2>/dev/null)
 
-test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO) $(TEST_VNC)
+test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO) $(TEST_VNC) $(TEST_RDP)
 	./$(TEST_CODEC)
 	./$(TEST_CONFIG)
 	./$(TEST_VDC)
 	./$(TEST_USB)
 	./$(TEST_AUDIO)
 	./$(TEST_VNC)
+	./$(TEST_RDP)
 	./tests/run_integration.sh
 
 install: all
@@ -233,6 +263,7 @@ install: all
 	install -m 0755 $(PANOSIM) $(DESTDIR)$(BINDIR)/panosim
 	install -m 0755 $(XPANO) $(DESTDIR)$(BINDIR)/Xpano
 	install -m 0755 $(PANOVNC) $(DESTDIR)$(BINDIR)/panovnc
+	$(if $(filter 1,$(HAVE_FREERDP3)),install -m 0755 $(PANORDP) $(DESTDIR)$(BINDIR)/panordp,)
 	$(if $(filter 1,$(HAVE_PIPEWIRE)),install -m 0755 $(PANO_AUDIO) $(DESTDIR)$(BINDIR)/pano-audio,)
 	install -m 0755 $(PANO_DRV) $(DESTDIR)$(XORG_MODDIR)/drivers/pano_drv.so
 	install -m 0755 $(PANO_INPUT_DRV) $(DESTDIR)$(XORG_MODDIR)/input/panoinput_drv.so

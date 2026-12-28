@@ -151,7 +151,7 @@ static int recv_step(tnp_session_t *s, int wait_ms, bool has_pending_seq,
     uint8_t buf[TNP_MAX_PACKET_SIZE + 512];
     struct sockaddr_in from;
     socklen_t from_len = sizeof(from);
-    ssize_t n = recvfrom(s->fd, buf, sizeof(buf), 0,
+    ssize_t n = recvfrom(s->fd, buf, sizeof(buf), MSG_DONTWAIT,
                          (struct sockaddr *)&from, &from_len);
     if (n <= 0) {
         return (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) ? 0 : -1;
@@ -265,7 +265,7 @@ int tnp_session_connect(tnp_session_t *s, const char *ip, uint16_t port, int tim
         uint8_t buf[TNP_MAX_PACKET_SIZE];
         struct sockaddr_in from;
         socklen_t from_len = sizeof(from);
-        ssize_t n = recvfrom(s->fd, buf, sizeof(buf), 0,
+        ssize_t n = recvfrom(s->fd, buf, sizeof(buf), MSG_DONTWAIT,
                              (struct sockaddr *)&from, &from_len);
         if (n < (ssize_t)TNP_HDR_SIZE) {
             continue;

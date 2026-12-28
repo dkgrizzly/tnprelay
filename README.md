@@ -19,6 +19,7 @@ Phase 1 (`libtnp`, `panod`, `panotest`, `panosim`) requires only a C11 compiler,
 - Optional build dependency for `pano-audio` (PipeWire relay): `libpipewire-0.3-dev` (auto-detected via `pkg-config`)
 - Runtime dependency for `Xpano`: `xserver-xorg-core` (`/usr/lib/xorg/Xorg`)
 - Optional build dependencies for `panovnc`: `zlib1g-dev`, `libjpeg-dev` (or `libjpeg62-turbo-dev`), and `libssl-dev` (all auto-detected via `pkg-config`)
+- Optional build dependencies for `panordp`: `freerdp3-dev` and `libwinpr3-dev` (auto-detected via `pkg-config`)
 - Optional runtime dependency for `pano-audio`: `pipewire` plus a session manager (e.g. `wireplumber`). `Xpano` continues gracefully without audio if PipeWire is absent or `--no-audio` is passed.
 
 ```sh
@@ -110,10 +111,34 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 ./build/panovnc --no-hardware --host 127.0.0.1:59 --max-frames 1 --verbose
 ```
 
+## Phase 4 Components
+
+- **`panordp`** (`src/panordp/`): FreeRDP 3 → TNP relay for stock Pano Logic G1 clients (strictly guarded by `cfg[0x00] == TNP_BOARD_G1`):
+  - **Milestone 1 (Core Video, TLS/NLA, DISP, Input):**
+    - Graphics & Display: `PIXEL_FORMAT_BGRX32` GDI + `RDPGFX` dynamic pipeline (`--no-gfx` falls back to GDI/RFX), plus `DISP` dynamic display control for EDID preferred mode negotiation (`--geometry` override, `1024×768` fallback, letterbox fallback).
+    - Security & Auth: NLA/CredSSP, TLS, and RDP security (`--user`, `--domain`, `--passwd-file` or `$PANO_RDP_PASSWORD`, `--no-nla`); strict CA verification by default with `--cert-tofu` (stores new cert, rejects changes) and `--cert-ignore` (accepts untrusted/self-signed certs for the session).
+    - Cursor & Input: G1 EP5 32×32 ARGB hardware cursor (`--no-hw-cursor` to disable, large-pointer crop/hotspot clamping) and G1 ISP1760 USB HID keyboard/mouse forwarding (`--no-usb` / `--view-only`, XT Set-1 extended scancodes, Lock LED ↔ `KBD_SYNC_*` sync).
+    - Thread-safe TNP I/O with recursive mutex guarding G1 session/USB access from FreeRDP worker threads and `MSG_DONTWAIT` socket reads.
+
+```sh
+# Basic RDP connection (EDID negotiation + USB HID + HW cursor):
+./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --user alice --passwd-file ~/.rdp/pw
+
+# Self-signed TLS / xrdp without NLA:
+./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --port 3389 --no-nla --cert-ignore
+
+# Trust-on-first-use certificate pinning:
+./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --cert-tofu
+
+# Offline smoke test (no Pano hardware):
+./build/panordp --no-hardware --host 127.0.0.1:13389 --no-nla --cert-ignore --max-frames 2 --verbose
+```
+
 ## Roadmap
 
 - `panovnc` Milestones 1 & 2 complete (core RFB 3.8, VeNCrypt/ARD/Tight auth, QEMU Audio, PipeWire bridge).
-- Follow-up relay: `panordp`, dispatched directly from `/etc/panologic/devices.conf`.
+- `panordp` Milestone 1 complete (FreeRDP 3 `RDPGFX`/`DISP`, NLA/TLS/cert policies, EP5 HW cursor, USB HID).
+- Next: `panordp` Milestone 2 (`RDPSND` playback, `AUDIN` mic capture, and optional PipeWire bridge).
 
 ## Documentation
 
