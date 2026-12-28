@@ -4,6 +4,7 @@
 
 #include "tnp/audio.h"
 #include "tnp/audio_ipc.h"
+#include "tnp/login_ui.h"
 #include "tnp/protocol.h"
 #include "tnp/session.h"
 #include "tnp/usb.h"
@@ -68,6 +69,11 @@ typedef struct {
     uint32_t    audio_rate;
     const char *audio_socket;
     const char *audio_bin;
+    login_gravity_t login_gravity;
+    int         login_margin_x;
+    int         login_margin_y;
+    const char *login_background;
+    bool        no_hostname;
     int         reconnect_sec;
     int         duration_sec;
     uint64_t    max_frames;
@@ -119,6 +125,10 @@ typedef struct {
     uint64_t           vdc_flushes;
     uint64_t           vdc_copyrects;
     uint64_t           vdc_errors;
+
+    bool               using_ui_creds;
+    char               ui_user[128];
+    char               ui_pass[128];
 } app_t;
 
 static void usage(const char *prog) {
@@ -146,6 +156,10 @@ static void usage(const char *prog) {
         "  --audio-rate <hz>      Audio sample rate: 48000|44100|22050|8000 (default: 48000)\n"
         "  --audio-socket <path>  AF_UNIX SOCK_SEQPACKET path for pano-audio\n"
         "  --audio-bin <path>     Path to pano-audio binary\n"
+        "  --login-gravity <g>    Login window position: nw|n|ne|e|se|s|sw|w|c (default: c)\n"
+        "  --login-margin <N|X,Y> Login window edge margin in pixels (default: 32,32)\n"
+        "  --login-background <f> Optional .png or .jpg background for login screen\n"
+        "  --no-hostname          Suppress hostname / IP display in login window\n"
         "  --reconnect <sec>      Reconnect on VNC disconnect after N seconds (default: 0=exit)\n"
         "  --duration <sec>       Exit cleanly after N seconds (testing)\n"
         "  --max-frames <n>       Exit cleanly after N decoded frames (testing)\n"
@@ -878,7 +892,7 @@ static int init_hardware(app_t *app) {
         app->hw_cursor_active = true;
     }
 
-    if (!app->opts.no_usb && !app->opts.view_only) {
+    if (!app->opts.no_usb) {
         if (tnp_usb_init_g1(&app->usb, &app->tnp, 1500) == 0) {
             app->usb_active = true;
             if (app->opts.verbose) {
@@ -933,14 +947,158 @@ static void shutdown_hardware(app_t *app) {
     app->disp_fb = NULL;
 }
 
-static int run_vnc_session(app_t *app, const char *password, const char *argv0) {
-    char host[256];
-    uint16_t port = app->opts.vnc_port;
-    if (rfb_parse_host_spec(app->opts.vnc_host_raw, host, sizeof(host),
-                            &port, app->opts.vnc_port_explicit) < 0) {
-        fprintf(stderr, "panovnc: invalid VNC host '%s'\n", app->opts.vnc_host_raw);
-        return -1;
+typedef struct {
+    app_t         *app;
+    login_ui_t    *ui;
+    login_action_t action;
+} login_cb_ctx_t;
+
+static void on_login_usb_input(const pano_input_ev_t *ev, void *ctx) {
+    login_cb_ctx_t *lc = (login_cb_ctx_t *)ctx;
+    app_t *app = lc->app;
+    login_ui_t *ui = lc->ui;
+
+    bool leds_changed = false;
+    uint8_t leds = 0u;
+    login_action_t act = login_ui_handle_input(ui, ev, &leds_changed, &leds);
+
+    if (ev->type == PANO_EV_REL_MOTION && app->hw_cursor_active && app->tnp_open) {
+        (void)tnp_cursor_move(&app->tnp, ui->cursor_x, ui->cursor_y, 0, 0, 200);
     }
+    if (leds_changed && app->usb_active) {
+        (void)tnp_usb_set_kbd_leds(&app->usb, leds, 200);
+    }
+    if (act == LOGIN_ACT_SUBMIT) {
+        lc->action = LOGIN_ACT_SUBMIT;
+    } else if (act == LOGIN_ACT_REDRAW && lc->action == LOGIN_ACT_NONE) {
+        lc->action = LOGIN_ACT_REDRAW;
+    }
+}
+
+static void ensure_login_ui_init(app_t *app, login_ui_t *ui, bool *ui_initialized,
+                                 const char *host_label) {
+    if (*ui_initialized) {
+        return;
+    }
+    login_ui_init(ui, app->disp_w, app->disp_h, host_label, NULL, app->opts.user);
+    login_ui_set_position(ui, app->opts.login_gravity,
+                          app->opts.login_margin_x, app->opts.login_margin_y);
+    login_ui_set_show_hostname(ui, !app->opts.no_hostname);
+    if (app->opts.login_background) {
+        if (login_ui_load_background(ui, app->opts.login_background) < 0) {
+            fprintf(stderr, "panovnc: warning: failed loading --login-background '%s'\n",
+                    app->opts.login_background);
+        }
+    }
+    *ui_initialized = true;
+}
+
+static bool run_login_ui(app_t *app, login_ui_t *ui) {
+    if (!app->tnp_open || !app->disp_fb) {
+        return false;
+    }
+
+    uint16_t bx = 0u, by = 0u, bw = 0u, bh = 0u;
+    login_ui_card_bounds(ui, &bx, &by, &bw, &bh);
+
+    login_ui_render(ui, app->disp_fb);
+    if (ui->bg_fb) {
+        (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                       app->disp_w, app->disp_w, app->disp_h,
+                                       0u, 0u, app->disp_w, app->disp_h, 4000);
+    } else {
+        clear_g1_screen(app);
+        (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                       app->disp_w, app->disp_w, app->disp_h,
+                                       bx, by, bw, bh, 2000);
+    }
+    if (app->hw_cursor_active) {
+        uint32_t cur[32u * 32u];
+        login_ui_build_cursor_argb32(cur);
+        (void)tnp_cursor_set_argb32(&app->tnp, cur, 32u, 32u, 0, 0, 500);
+        (void)tnp_cursor_move(&app->tnp, ui->cursor_x, ui->cursor_y, 0, 0, 500);
+        app->cursor_x = ui->cursor_x;
+        app->cursor_y = ui->cursor_y;
+        app->hot_x = 0;
+        app->hot_y = 0;
+        app->cursor_visible = true;
+    }
+    app->vdc_flushes++;
+
+    if (app->opts.verbose) {
+        fprintf(stderr, "panovnc: displaying login UI (%ux%u, card=%dx%d+%d+%d, bg=%d, user=%d)\n",
+                (unsigned)app->disp_w, (unsigned)app->disp_h,
+                ui->card.w, ui->card.h, ui->card.x, ui->card.y,
+                ui->bg_fb ? 1 : 0, ui->show_username ? 1 : 0);
+    }
+
+    uint64_t start_ms = tnp_monotonic_ms();
+    while (!g_stop && !app->irq_exit) {
+        if (app->opts.duration_sec > 0 &&
+            (tnp_monotonic_ms() - start_ms) >= (uint64_t)app->opts.duration_sec * 1000u) {
+            return false;
+        }
+
+        if (tnp_session_poll(&app->tnp, 0) < 0) {
+            fprintf(stderr, "panovnc: TNP session reset by peer\n");
+            app->irq_exit = true;
+            return false;
+        }
+
+        login_cb_ctx_t lc = { .app = app, .ui = ui, .action = LOGIN_ACT_NONE };
+        if (app->usb_active) {
+            (void)tnp_usb_poll_hid(&app->usb, on_login_usb_input, &lc, 200);
+        }
+
+        if (lc.action == LOGIN_ACT_REDRAW) {
+            login_ui_render(ui, app->disp_fb);
+            int vrc = tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                              app->disp_w, app->disp_w, app->disp_h,
+                                              bx, by, bw, bh, 1000);
+            if (vrc < 0) app->vdc_errors++;
+            else app->vdc_flushes++;
+        } else if (lc.action == LOGIN_ACT_SUBMIT) {
+            login_ui_set_status(ui, "Connecting...", false);
+            login_ui_render(ui, app->disp_fb);
+            (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                           app->disp_w, app->disp_w, app->disp_h,
+                                           bx, by, bw, bh, 1000);
+            app->vdc_flushes++;
+
+            if (ui->show_username) {
+                snprintf(app->ui_user, sizeof(app->ui_user), "%s", ui->username);
+            } else {
+                app->ui_user[0] = '\0';
+            }
+            snprintf(app->ui_pass, sizeof(app->ui_pass), "%s", ui->password);
+            app->using_ui_creds = true;
+            return true;
+        }
+
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 4000000L }; /* 4 ms */
+        nanosleep(&ts, NULL);
+    }
+    return false;
+}
+
+static bool rfb_auth_needs_username(const rfb_client_t *c) {
+    if (c->auth_type == RFB_SEC_ARD) {
+        return true;
+    }
+    if (c->auth_type == RFB_SEC_VENCRYPT) {
+        return (c->vencrypt_sub == VENCRYPT_SUB_PLAIN ||
+                c->vencrypt_sub == VENCRYPT_SUB_TLS_PLAIN ||
+                c->vencrypt_sub == VENCRYPT_SUB_X509_PLAIN);
+    }
+    return false;
+}
+
+static int run_vnc_session(app_t *app, const char *host, uint16_t port,
+                           const char *password, const char *argv0,
+                           char *err_msg, size_t err_cap,
+                           bool *auth_needs_user_out) {
+    if (err_msg && err_cap > 0u) err_msg[0] = '\0';
+    if (auth_needs_user_out) *auth_needs_user_out = false;
 
     rfb_init(&app->rfb);
     app->rfb.on_dirty            = on_rfb_dirty;
@@ -957,11 +1115,14 @@ static int run_vnc_session(app_t *app, const char *password, const char *argv0) 
                             app->opts.audio_mode == AUDIO_MODE_AUTO);
     app->audio_use_qemu = false;
 
+    const char *eff_user = app->using_ui_creds ? app->ui_user : app->opts.user;
+    const char *eff_pass = app->using_ui_creds ? app->ui_pass : password;
+
     rfb_connect_opts_t ropts = {
         .host              = host,
         .port              = port,
-        .user              = app->opts.user,
-        .password          = password,
+        .user              = eff_user,
+        .password          = eff_pass,
         .ca_file           = app->opts.ca_file,
         .tls_insecure      = app->opts.tls_insecure,
         .shared            = !app->opts.exclusive,
@@ -971,10 +1132,22 @@ static int run_vnc_session(app_t *app, const char *password, const char *argv0) 
         .encodings_csv     = app->opts.encodings,
     };
 
-    if (rfb_connect(&app->rfb, &ropts) < 0) {
-        fprintf(stderr, "panovnc: %s\n", app->rfb.err[0] ? app->rfb.err : "connect failed");
+    int crc = rfb_connect(&app->rfb, &ropts);
+    if (crc < 0) {
+        if (err_msg && err_cap > 0u && app->rfb.auth_err[0] != '\0') {
+            snprintf(err_msg, err_cap, "%s", app->rfb.auth_err);
+        }
+        if (auth_needs_user_out) {
+            *auth_needs_user_out = rfb_auth_needs_username(&app->rfb);
+        }
+        if (crc != RFB_RC_NEED_PASSWORD && crc != RFB_RC_NEED_USER_PASS) {
+            fprintf(stderr, "panovnc: %s\n", app->rfb.err[0] ? app->rfb.err : "connect failed");
+        } else if (app->opts.verbose) {
+            fprintf(stderr, "panovnc: server requires %s; opening login UI\n",
+                    crc == RFB_RC_NEED_USER_PASS ? "username and password" : "password");
+        }
         rfb_close(&app->rfb);
-        return -1;
+        return crc;
     }
 
     app->have_dirty = false;
@@ -1106,7 +1279,7 @@ static int run_vnc_session(app_t *app, const char *password, const char *argv0) 
         }
 
         now = tnp_monotonic_ms();
-        if (app->usb_active && (now - last_usb_ms) >= 4u) {
+        if (app->usb_active && !app->opts.view_only && (now - last_usb_ms) >= 4u) {
             last_usb_ms = now;
             (void)tnp_usb_poll_hid(&app->usb, on_usb_input, app, 200);
         }
@@ -1146,6 +1319,9 @@ int main(int argc, char **argv) {
     app.audio_pid = -1;
     app.opts.audio_mode = AUDIO_MODE_AUTO;
     app.opts.audio_rate = TNP_AUDIO_DEFAULT_RATE;
+    app.opts.login_gravity = LOGIN_GRAV_C;
+    app.opts.login_margin_x = 32;
+    app.opts.login_margin_y = 32;
     app.opts.pano_ip = getenv("PANO_IP");
     const char *env_tp = getenv("PANO_TNP_PORT");
     app.opts.tnp_port = (env_tp && *env_tp) ? (uint16_t)atoi(env_tp) : TNP_STREAM_PORT;
@@ -1208,6 +1384,20 @@ int main(int argc, char **argv) {
             app.opts.audio_socket = argv[++i];
         } else if (strcmp(argv[i], "--audio-bin") == 0 && i + 1 < argc) {
             app.opts.audio_bin = argv[++i];
+        } else if (strcmp(argv[i], "--login-gravity") == 0 && i + 1 < argc) {
+            if (!login_parse_gravity(argv[++i], &app.opts.login_gravity)) {
+                fprintf(stderr, "panovnc: invalid --login-gravity (use nw|n|ne|e|se|s|sw|w|c)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--login-margin") == 0 && i + 1 < argc) {
+            if (!login_parse_margin(argv[++i], &app.opts.login_margin_x, &app.opts.login_margin_y)) {
+                fprintf(stderr, "panovnc: invalid --login-margin (use N or X,Y)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--login-background") == 0 && i + 1 < argc) {
+            app.opts.login_background = argv[++i];
+        } else if (strcmp(argv[i], "--no-hostname") == 0) {
+            app.opts.no_hostname = true;
         } else if (strcmp(argv[i], "--reconnect") == 0 && i + 1 < argc) {
             app.opts.reconnect_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
@@ -1226,6 +1416,14 @@ int main(int argc, char **argv) {
     if (!app.opts.vnc_host_raw || !*app.opts.vnc_host_raw) {
         fprintf(stderr, "panovnc: --host is required\n");
         usage(argv[0]);
+        return 2;
+    }
+
+    char host[256];
+    uint16_t port = app.opts.vnc_port;
+    if (rfb_parse_host_spec(app.opts.vnc_host_raw, host, sizeof(host),
+                            &port, app.opts.vnc_port_explicit) < 0) {
+        fprintf(stderr, "panovnc: invalid VNC host '%s'\n", app.opts.vnc_host_raw);
         return 2;
     }
 
@@ -1255,9 +1453,64 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char host_label[270];
+    if (port == 5900u) {
+        snprintf(host_label, sizeof(host_label), "%s", host);
+    } else {
+        snprintf(host_label, sizeof(host_label), "%s:%u", host, (unsigned)port);
+    }
+
+    login_ui_t ui;
+    bool ui_initialized = false;
+    bool in_login_flow = false;
     int exit_code = 0;
+
     for (;;) {
-        int rc = run_vnc_session(&app, password, argv[0]);
+        char err_msg[160];
+        bool auth_needs_user = false;
+        int rc = run_vnc_session(&app, host, port, password, argv[0],
+                                 err_msg, sizeof(err_msg), &auth_needs_user);
+        if (rc == RFB_RC_NEED_PASSWORD || rc == RFB_RC_NEED_USER_PASS) {
+            if (app.opts.no_hardware || !app.usb_active) {
+                fprintf(stderr, "panovnc: server requires %s (none provided)\n",
+                        rc == RFB_RC_NEED_USER_PASS ? "username and password" : "password");
+                exit_code = 1;
+                break;
+            }
+            ensure_login_ui_init(&app, &ui, &ui_initialized, host_label);
+            login_ui_set_show_username(&ui, rc == RFB_RC_NEED_USER_PASS);
+            login_ui_set_status(&ui, "", false);
+            in_login_flow = true;
+            if (!run_login_ui(&app, &ui)) {
+                break;
+            }
+            continue;
+        }
+        if (rc == RFB_RC_AUTH_FAILED) {
+            if (app.opts.no_hardware || !app.usb_active) {
+                fprintf(stderr, "panovnc: authentication failed: %s\n",
+                        err_msg[0] ? err_msg : "invalid credentials");
+                exit_code = 1;
+                break;
+            }
+            ensure_login_ui_init(&app, &ui, &ui_initialized, host_label);
+            login_ui_set_show_username(&ui, auth_needs_user);
+            login_ui_clear_password(&ui);
+            login_ui_set_status(&ui, err_msg[0] ? err_msg : "Authentication failed", true);
+            in_login_flow = true;
+            if (!run_login_ui(&app, &ui)) {
+                break;
+            }
+            continue;
+        }
+        if (rc == RFB_RC_ERROR && in_login_flow && !app.opts.no_hardware &&
+            app.usb_active && !g_stop && !app.irq_exit) {
+            login_ui_set_status(&ui, "Connection failed - retry", true);
+            if (!run_login_ui(&app, &ui)) {
+                break;
+            }
+            continue;
+        }
         if (rc < 0 && app.opts.reconnect_sec <= 0) {
             exit_code = 1;
             break;
@@ -1268,6 +1521,11 @@ int main(int argc, char **argv) {
         if (app.opts.duration_sec > 0 || app.opts.max_frames > 0) {
             break;
         }
+        if (in_login_flow) {
+            app.using_ui_creds = false;
+            login_ui_clear_password(&ui);
+            memset(app.ui_pass, 0, sizeof(app.ui_pass));
+        }
         if (app.opts.verbose) {
             fprintf(stderr, "panovnc: reconnecting in %d s...\n", app.opts.reconnect_sec);
         }
@@ -1277,6 +1535,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (ui_initialized) {
+        login_ui_free(&ui);
+    }
+    memset(app.ui_pass, 0, sizeof(app.ui_pass));
+    if (app.opts.verbose && app.tnp_open) {
+        fprintf(stderr, "panovnc: exit summary vdc_flushes=%lu vdc_err=%lu\n",
+                (unsigned long)app.vdc_flushes, (unsigned long)app.vdc_errors);
+    }
     shutdown_hardware(&app);
     memset(password, 0, sizeof(password));
     return exit_code;

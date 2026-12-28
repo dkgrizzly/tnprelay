@@ -41,13 +41,18 @@ autoconnect = false
 # autoconnect = true
 # command = /usr/local/bin/Xpano --ip %i --mac %m --display :10
 #
-# VNC relay (panovnc; supports --passwd-file, --user, --audio auto|qemu|pipewire|none):
+# VNC relay (panovnc; omits --passwd-file to prompt on-screen when auth is required;
+# supports --passwd-file, --user, --audio auto|qemu|pipewire|none,
+# --login-gravity, --login-margin, --login-background, --no-hostname):
 # [00:1c:02:11:22:33]
 # enabled = true
 # autoconnect = true
 # command = /usr/local/bin/panovnc --ip %i --mac %m --host 10.0.0.10 --port 5900
 #
-# RDP relay (panordp; supports --user, --domain, --passwd-file, --cert-tofu, --cert-ignore, --no-nla, --no-gfx, --audio auto|rdp|pipewire|none, --no-mic):
+# RDP relay (panordp; omits --passwd-file to prompt on-screen for NLA;
+# supports --user, --domain, --passwd-file, --cert-tofu, --cert-ignore, --no-nla, --no-gfx,
+# --audio auto|rdp|pipewire|none, --no-mic,
+# --login-gravity, --login-margin, --login-background, --no-hostname):
 # [00:1c:02:11:22:34]
 # enabled = true
 # autoconnect = true

@@ -180,6 +180,16 @@ struct rfb_client {
     void                     *cb_ctx;
 
     char            err[256];
+    char            auth_err[160];
+};
+
+/* rfb_connect() return codes */
+enum {
+    RFB_RC_OK             =  0,
+    RFB_RC_ERROR          = -1,
+    RFB_RC_NEED_PASSWORD  = -2, /* password-only auth (VncAuth / TLSVnc / X509Vnc) */
+    RFB_RC_NEED_USER_PASS = -3, /* username + password auth (VeNCrypt Plain / ARD) */
+    RFB_RC_AUTH_FAILED    = -4, /* server rejected credentials */
 };
 
 /* Lifecycle & connection (rfb_io.c) */

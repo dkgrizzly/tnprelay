@@ -1,5 +1,6 @@
 #include "../src/panordp/audio.h"
 #include "../src/panordp/keymap.h"
+#include "tnp/login_ui.h"
 #include "../src/panordp/util.h"
 
 #include <assert.h>
@@ -225,13 +226,235 @@ static void test_audio_helpers(void) {
     printf("  test_audio_helpers: OK\n");
 }
 
+static void send_key(login_ui_t *ui, uint8_t code, uint8_t down, login_action_t *last) {
+    pano_input_ev_t ev = { .magic = PANO_INPUT_MAGIC, .type = PANO_EV_KEY,
+                           .code = code, .value = down };
+    login_action_t act = login_ui_handle_input(ui, &ev, NULL, NULL);
+    if (last) *last = act;
+}
+
+static void test_evdev_ascii(void) {
+    rdp_kbd_state_t st;
+    memset(&st, 0, sizeof(st));
+    assert(rdp_evdev_to_ascii(30u, &st) == 'a'); /* A */
+    assert(rdp_evdev_to_ascii(2u, &st) == '1');  /* 1 */
+    assert(rdp_evdev_to_ascii(57u, &st) == ' '); /* Space */
+
+    rdp_kbd_state_update(&st, 42u, true, NULL);  /* LShift down */
+    assert(rdp_evdev_to_ascii(30u, &st) == 'A');
+    assert(rdp_evdev_to_ascii(2u, &st) == '!');
+
+    rdp_kbd_state_update(&st, 58u, true, NULL);  /* Caps Lock ON */
+    assert(rdp_evdev_to_ascii(30u, &st) == 'a'); /* Shift XOR Caps */
+    assert(rdp_evdev_to_ascii(2u, &st) == '!');  /* Digits ignore Caps */
+
+    rdp_kbd_state_update(&st, 42u, false, NULL); /* LShift up */
+    assert(rdp_evdev_to_ascii(30u, &st) == 'A');
+    assert(rdp_evdev_to_ascii(2u, &st) == '1');
+
+    assert(rdp_evdev_to_ascii(82u, &st) == 0);   /* KP0 without NumLock */
+    rdp_kbd_state_update(&st, 69u, true, NULL);  /* NumLock ON */
+    assert(rdp_evdev_to_ascii(82u, &st) == '0');
+    assert(rdp_evdev_to_ascii(83u, &st) == '.');
+    assert(rdp_evdev_to_ascii(98u, &st) == '/');
+
+    printf("  test_evdev_ascii: OK\n");
+}
+
+static void test_login_ui(void) {
+    login_ui_t ui;
+    login_action_t act = LOGIN_ACT_NONE;
+
+    /* Gravity & margin parsers */
+    login_gravity_t g = LOGIN_GRAV_C;
+    assert(login_parse_gravity("nw", &g) && g == LOGIN_GRAV_NW);
+    assert(login_parse_gravity("N", &g)  && g == LOGIN_GRAV_N);
+    assert(login_parse_gravity("ne", &g) && g == LOGIN_GRAV_NE);
+    assert(login_parse_gravity("E", &g)  && g == LOGIN_GRAV_E);
+    assert(login_parse_gravity("se", &g) && g == LOGIN_GRAV_SE);
+    assert(login_parse_gravity("s", &g)  && g == LOGIN_GRAV_S);
+    assert(login_parse_gravity("sw", &g) && g == LOGIN_GRAV_SW);
+    assert(login_parse_gravity("w", &g)  && g == LOGIN_GRAV_W);
+    assert(login_parse_gravity("c", &g)  && g == LOGIN_GRAV_C);
+    assert(!login_parse_gravity("center", &g));
+
+    int mx = -1, my = -1;
+    assert(login_parse_margin("24", &mx, &my) && mx == 24 && my == 24);
+    assert(login_parse_margin("40,18", &mx, &my) && mx == 40 && my == 18);
+    assert(!login_parse_margin("-5", &mx, &my));
+    assert(!login_parse_margin("10,20,30", &mx, &my));
+    assert(!login_parse_margin("abc", &mx, &my));
+
+    /* DOMAIN\user splitting */
+    char dom[64], usr[64];
+    login_ui_split_user("CORP\\alice", dom, sizeof(dom), usr, sizeof(usr));
+    assert(strcmp(dom, "CORP") == 0 && strcmp(usr, "alice") == 0);
+    login_ui_split_user("alice", dom, sizeof(dom), usr, sizeof(usr));
+    assert(strcmp(dom, "") == 0 && strcmp(usr, "alice") == 0);
+
+    /* Positioning check */
+    login_ui_init(&ui, 1024u, 768u, "host.example:3389", NULL, NULL);
+    assert(ui.focus == LOGIN_FOCUS_USER);
+    assert(ui.show_hostname);
+    assert(ui.btn_cx - ui.btn_r > ui.user_box.x + ui.user_box.w);
+    assert(ui.btn_cx - ui.btn_r > ui.pass_box.x + ui.pass_box.w);
+    assert(ui.btn_cy == ui.pass_box.y + ui.pass_box.h / 2);
+    login_ui_set_position(&ui, LOGIN_GRAV_NW, 20, 15);
+    assert(ui.card.x == 20 && ui.card.y == 15);
+    login_ui_set_position(&ui, LOGIN_GRAV_SE, 40, 30);
+    assert(ui.card.x == 1024 - ui.card.w - 40 && ui.card.y == 768 - ui.card.h - 30);
+    login_ui_set_position(&ui, LOGIN_GRAV_C, 32, 32);
+    assert(ui.card.x == (1024 - ui.card.w) / 2 && ui.card.y == (768 - ui.card.h) / 2);
+
+    /* Type "ab", Backspace -> "a", Tab -> Password, type "xy" */
+    send_key(&ui, 30u, 1u, &act); send_key(&ui, 30u, 0u, NULL);
+    send_key(&ui, 48u, 1u, &act); send_key(&ui, 48u, 0u, NULL);
+    assert(strcmp(ui.username, "ab") == 0);
+    send_key(&ui, 14u, 1u, &act); send_key(&ui, 14u, 0u, NULL);
+    assert(strcmp(ui.username, "a") == 0);
+    send_key(&ui, 15u, 1u, &act); send_key(&ui, 15u, 0u, NULL);
+    assert(ui.focus == LOGIN_FOCUS_PASS);
+    send_key(&ui, 45u, 1u, &act); send_key(&ui, 45u, 0u, NULL);
+    send_key(&ui, 21u, 1u, &act); send_key(&ui, 21u, 0u, NULL);
+    assert(strcmp(ui.password, "xy") == 0);
+
+    /* Shift+Tab goes back to Username; Enter on Password submits */
+    send_key(&ui, 42u, 1u, NULL);
+    send_key(&ui, 15u, 1u, &act); send_key(&ui, 15u, 0u, NULL);
+    send_key(&ui, 42u, 0u, NULL);
+    assert(ui.focus == LOGIN_FOCUS_USER);
+    send_key(&ui, 15u, 1u, &act); send_key(&ui, 15u, 0u, NULL);
+    assert(ui.focus == LOGIN_FOCUS_PASS);
+    send_key(&ui, 28u, 1u, &act);
+    assert(act == LOGIN_ACT_SUBMIT);
+
+    /* Pre-fill domain + user combines into DOMAIN\user */
+    login_ui_init(&ui, 1024u, 768u, "rdp.example", "CORP", "alice");
+    assert(ui.focus == LOGIN_FOCUS_PASS);
+    assert(strcmp(ui.username, "CORP\\alice") == 0);
+    login_ui_set_status(&ui, "Invalid username or password", true);
+
+    uint32_t *fb = (uint32_t *)calloc(1024u * 768u, sizeof(uint32_t));
+    assert(fb != NULL);
+
+    /* --no-hostname hides header/divider and shrinks card height */
+    int h_with_host = ui.card.h;
+    login_ui_set_show_hostname(&ui, false);
+    assert(!ui.show_hostname && ui.card.h < h_with_host);
+    login_ui_render(&ui, fb);
+    for (int x = ui.card.x + 28; x < ui.card.x + ui.card.w - 28; x++) {
+        uint32_t hdr_px = fb[(size_t)(ui.card.y + 18) * 1024u + (size_t)x];
+        assert((hdr_px & 0xFFu) > ((hdr_px >> 16) & 0xFFu) + 40u); /* pure card blue, no white text */
+    }
+    login_ui_set_show_hostname(&ui, true);
+    assert(ui.card.h == h_with_host);
+
+    /* State 1: Inactive login button (window blue shows through, white outline & arrow) */
+    login_ui_render(&ui, fb);
+    assert(fb[0] == 0x00000000u);
+    assert(fb[(size_t)ui.card.y * 1024u + (size_t)ui.card.x] == 0x00000000u);
+    uint32_t card_px = fb[(size_t)(ui.card.y + 10) * 1024u + (size_t)(ui.card.x + 40)];
+    assert((card_px & 0xFFu) > ((card_px >> 16) & 0xFFu));
+    uint32_t inact_fill = fb[(size_t)(ui.btn_cy + 14) * 1024u + (size_t)ui.btn_cx];
+    assert((inact_fill & 0xFFu) > ((inact_fill >> 16) & 0xFFu)); /* blue shows through */
+    uint32_t inact_arr = fb[(size_t)ui.btn_cy * 1024u + (size_t)ui.btn_cx];
+    assert(((inact_arr >> 16) & 0xFFu) > 220u && (inact_arr & 0xFFu) > 220u); /* white arrow */
+
+    /* State 2: Hover / focus login button (yellow fill, black arrow) */
+    pano_input_ev_t mv = { .magic = PANO_INPUT_MAGIC, .type = PANO_EV_REL_MOTION,
+                           .dx = ui.btn_cx - ui.cursor_x, .dy = ui.btn_cy - ui.cursor_y };
+    assert(login_ui_handle_input(&ui, &mv, NULL, NULL) == LOGIN_ACT_REDRAW);
+    assert(ui.hover_btn);
+    login_ui_render(&ui, fb);
+    uint32_t hov_fill = fb[(size_t)(ui.btn_cy + 14) * 1024u + (size_t)ui.btn_cx];
+    assert(((hov_fill >> 16) & 0xFFu) > 220u && ((hov_fill >> 8) & 0xFFu) > 190u && (hov_fill & 0xFFu) < 100u);
+    uint32_t hov_arr = fb[(size_t)ui.btn_cy * 1024u + (size_t)ui.btn_cx];
+    assert(((hov_arr >> 16) & 0xFFu) < 40u);
+
+    /* State 3: Pressed login button (black fill, yellow outline & arrow) */
+    pano_input_ev_t dn = { .magic = PANO_INPUT_MAGIC, .type = PANO_EV_BUTTON,
+                           .code = 1u, .value = 1u };
+    assert(login_ui_handle_input(&ui, &dn, NULL, NULL) == LOGIN_ACT_REDRAW);
+    assert(ui.btn_pressed);
+    login_ui_render(&ui, fb);
+    uint32_t prs_fill = fb[(size_t)(ui.btn_cy + 14) * 1024u + (size_t)ui.btn_cx];
+    assert(((prs_fill >> 16) & 0xFFu) < 20u && (prs_fill & 0xFFu) < 20u); /* black fill */
+    uint32_t prs_arr = fb[(size_t)ui.btn_cy * 1024u + (size_t)ui.btn_cx];
+    assert(((prs_arr >> 16) & 0xFFu) > 220u && ((prs_arr >> 8) & 0xFFu) > 190u && (prs_arr & 0xFFu) < 100u);
+
+    /* Release inside circle submits */
+    pano_input_ev_t up = { .magic = PANO_INPUT_MAGIC, .type = PANO_EV_BUTTON,
+                           .code = 1u, .value = 0u };
+    assert(login_ui_handle_input(&ui, &up, NULL, NULL) == LOGIN_ACT_SUBMIT);
+    assert(!ui.btn_pressed);
+
+    /* Embedded 1x1 solid red PNG background test */
+    static const uint8_t png1x1[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+        0x00, 0x00, 0x00, 0x0C, 'I', 'D', 'A', 'T',
+        0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00,
+        0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0,
+        0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D',
+        0xAE, 0x42, 0x60, 0x82
+    };
+    char ppath[] = "/tmp/test_rdp_bg_XXXXXX";
+    int fd = mkstemp(ppath);
+    assert(fd >= 0);
+    assert(write(fd, png1x1, sizeof(png1x1)) == (ssize_t)sizeof(png1x1));
+    close(fd);
+    assert(login_ui_load_background(&ui, ppath) == 0);
+    unlink(ppath);
+    login_ui_render(&ui, fb);
+    assert(fb[0] == 0x00FF0000u); /* red background outside card */
+    free(fb);
+
+    assert(login_ui_load_background(&ui, "/tmp/nonexistent_panordp_bg_999.png") < 0);
+
+    /* Password-only mode (compact card for VncAuth / TLSVnc / X509Vnc) */
+    ui.focus = LOGIN_FOCUS_USER;
+    login_ui_set_show_username(&ui, false);
+    assert(!ui.show_username);
+    assert(ui.card.h == 158);
+    assert(ui.focus == LOGIN_FOCUS_PASS);
+    assert(ui.btn_cy == ui.pass_box.y + ui.pass_box.h / 2);
+    /* Tab toggles strictly between Password and Submit */
+    send_key(&ui, 15u, 1u, &act); send_key(&ui, 15u, 0u, NULL);
+    assert(ui.focus == LOGIN_FOCUS_SUBMIT);
+    send_key(&ui, 15u, 1u, &act); send_key(&ui, 15u, 0u, NULL);
+    assert(ui.focus == LOGIN_FOCUS_PASS);
+    /* Combining --no-hostname with password-only mode */
+    login_ui_set_show_hostname(&ui, false);
+    assert(ui.card.h == 128);
+    assert(ui.btn_cy == ui.pass_box.y + ui.pass_box.h / 2);
+    login_ui_set_show_hostname(&ui, true);
+    login_ui_set_show_username(&ui, true);
+    assert(ui.card.h == 232);
+
+    /* Password clearing zeroes all bytes */
+    snprintf(ui.password, sizeof(ui.password), "supersecret");
+    login_ui_clear_password(&ui);
+    for (size_t i = 0; i < sizeof(ui.password); i++) {
+        assert(ui.password[i] == '\0');
+    }
+    assert(ui.focus == LOGIN_FOCUS_PASS);
+    login_ui_free(&ui);
+    assert(ui.bg_fb == NULL);
+
+    printf("  test_login_ui: OK\n");
+}
+
 int main(void) {
     printf("test_rdp:\n");
     test_keymap();
+    test_evdev_ascii();
     test_host_spec();
     test_password_file();
     test_pointer_crop();
     test_audio_helpers();
+    test_login_ui();
     printf("test_rdp: ALL PASSED\n");
     return 0;
 }

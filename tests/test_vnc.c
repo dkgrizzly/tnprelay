@@ -35,6 +35,25 @@ static int mem_read(void *ctx, uint8_t *buf, size_t len) {
 }
 
 typedef struct {
+    mem_io_t rx;
+    uint8_t  tx[512];
+    size_t   tx_len;
+} mem_rw_t;
+
+static int mem_rw_read(void *ctx, uint8_t *buf, size_t len) {
+    return mem_read(&((mem_rw_t *)ctx)->rx, buf, len);
+}
+
+static int mem_rw_write(void *ctx, const uint8_t *buf, size_t len) {
+    mem_rw_t *rw = (mem_rw_t *)ctx;
+    if (rw->tx_len + len <= sizeof(rw->tx)) {
+        memcpy(rw->tx + rw->tx_len, buf, len);
+    }
+    rw->tx_len += len;
+    return 0;
+}
+
+typedef struct {
     bool     got_copy;
     uint16_t csx, csy, cdx, cdy, cw, ch;
     bool     got_cursor;
@@ -370,12 +389,122 @@ static void test_ard_roundtrip(void) {
 }
 #endif
 
+static void test_rfb_auth_probes(void) {
+    rfb_client_t c;
+    rfb_connect_opts_t opts = {
+        .host = "127.0.0.1",
+        .port = 5900,
+        .shared = true,
+        .timeout_ms = 1000,
+    };
+
+    /* 1. RFB 3.8 VncAuth with empty password -> RFB_RC_NEED_PASSWORD, no 16B response sent */
+    static const uint8_t vnc_probe[] = {
+        'R','F','B',' ','0','0','3','.','0','0','8','\n',
+        1, RFB_SEC_VNCAUTH
+    };
+    mem_rw_t rw = { .rx = { vnc_probe, sizeof(vnc_probe), 0 }, .tx_len = 0 };
+    rfb_init(&c);
+    c.read_fn = mem_rw_read; c.write_fn = mem_rw_write; c.io_ctx = &rw;
+    opts.user = NULL; opts.password = "";
+    assert(rfb_connect(&c, &opts) == RFB_RC_NEED_PASSWORD);
+    assert(c.auth_type == RFB_SEC_VNCAUTH);
+    assert(rw.tx_len == 12u); /* only version reply written; sec choice not sent */
+    rfb_close(&c);
+
+    /* 2. RFB 3.8 VncAuth with wrong password -> RFB_RC_AUTH_FAILED + clean auth_err */
+    const char *reason = "Authentication failure";
+    uint8_t vnc_fail[12 + 2 + 16 + 4 + 4 + 22];
+    size_t p = 0;
+    memcpy(vnc_fail + p, "RFB 003.008\n", 12); p += 12;
+    vnc_fail[p++] = 1; vnc_fail[p++] = RFB_SEC_VNCAUTH;
+    memset(vnc_fail + p, 0x5Au, 16); p += 16; /* challenge */
+    rfb_put_be32(vnc_fail + p, 1u); p += 4;  /* SecurityResult = failed */
+    rfb_put_be32(vnc_fail + p, 22u); p += 4; /* reason length */
+    memcpy(vnc_fail + p, reason, 22); p += 22;
+    rw = (mem_rw_t){ .rx = { vnc_fail, p, 0 }, .tx_len = 0 };
+    rfb_init(&c);
+    c.read_fn = mem_rw_read; c.write_fn = mem_rw_write; c.io_ctx = &rw;
+    opts.password = "wrongpw";
+    assert(rfb_connect(&c, &opts) == RFB_RC_AUTH_FAILED);
+    assert(strcmp(c.auth_err, "Authentication failure") == 0);
+    assert(rw.tx_len == 12u + 1u + 16u);
+    rfb_close(&c);
+
+    /* 3. RFB 3.8 Tight (VncAuth only) with empty password -> RFB_RC_NEED_PASSWORD */
+    uint8_t tight_probe[12 + 2 + 4 + 4 + 16];
+    p = 0;
+    memcpy(tight_probe + p, "RFB 003.008\n", 12); p += 12;
+    tight_probe[p++] = 1; tight_probe[p++] = RFB_SEC_TIGHT;
+    rfb_put_be32(tight_probe + p, 0u); p += 4; /* 0 tunnels */
+    rfb_put_be32(tight_probe + p, 1u); p += 4; /* 1 auth cap */
+    rfb_put_be32(tight_probe + p, RFB_SEC_VNCAUTH); p += 4;
+    memset(tight_probe + p, 0, 12); p += 12;
+    rw = (mem_rw_t){ .rx = { tight_probe, p, 0 }, .tx_len = 0 };
+    rfb_init(&c);
+    c.read_fn = mem_rw_read; c.write_fn = mem_rw_write; c.io_ctx = &rw;
+    opts.password = "";
+    assert(rfb_connect(&c, &opts) == RFB_RC_NEED_PASSWORD);
+    assert(c.auth_type == RFB_SEC_TIGHT);
+    rfb_close(&c);
+
+    /* 4. RFB 3.8 VeNCrypt PLAIN with missing creds -> RFB_RC_NEED_USER_PASS */
+    uint8_t ve_plain[12 + 2 + 2 + 1 + 1 + 4];
+    p = 0;
+    memcpy(ve_plain + p, "RFB 003.008\n", 12); p += 12;
+    ve_plain[p++] = 1; ve_plain[p++] = RFB_SEC_VENCRYPT;
+    ve_plain[p++] = 0; ve_plain[p++] = 2; /* VeNCrypt 0.2 */
+    ve_plain[p++] = 0;                    /* ack ok */
+    ve_plain[p++] = 1;                    /* 1 subtype */
+    rfb_put_be32(ve_plain + p, VENCRYPT_SUB_PLAIN); p += 4;
+    rw = (mem_rw_t){ .rx = { ve_plain, p, 0 }, .tx_len = 0 };
+    rfb_init(&c);
+    c.read_fn = mem_rw_read; c.write_fn = mem_rw_write; c.io_ctx = &rw;
+    opts.user = NULL; opts.password = "";
+    assert(rfb_connect(&c, &opts) == RFB_RC_NEED_USER_PASS);
+    assert(c.vencrypt_sub == VENCRYPT_SUB_PLAIN);
+    rfb_close(&c);
+
+#ifdef HAVE_OPENSSL
+    /* 5. RFB 3.8 VeNCrypt TLS_VNC with empty password -> RFB_RC_NEED_PASSWORD */
+    uint8_t ve_tlsvnc[12 + 2 + 2 + 1 + 1 + 4];
+    p = 0;
+    memcpy(ve_tlsvnc + p, "RFB 003.008\n", 12); p += 12;
+    ve_tlsvnc[p++] = 1; ve_tlsvnc[p++] = RFB_SEC_VENCRYPT;
+    ve_tlsvnc[p++] = 0; ve_tlsvnc[p++] = 2;
+    ve_tlsvnc[p++] = 0;
+    ve_tlsvnc[p++] = 1;
+    rfb_put_be32(ve_tlsvnc + p, VENCRYPT_SUB_TLS_VNC); p += 4;
+    rw = (mem_rw_t){ .rx = { ve_tlsvnc, p, 0 }, .tx_len = 0 };
+    rfb_init(&c);
+    c.read_fn = mem_rw_read; c.write_fn = mem_rw_write; c.io_ctx = &rw;
+    opts.user = NULL; opts.password = "";
+    assert(rfb_connect(&c, &opts) == RFB_RC_NEED_PASSWORD);
+    assert(c.vencrypt_sub == VENCRYPT_SUB_TLS_VNC);
+    rfb_close(&c);
+
+    /* 6. RFB 3.8 ARD with missing creds -> RFB_RC_NEED_USER_PASS */
+    static const uint8_t ard_probe[] = {
+        'R','F','B',' ','0','0','3','.','0','0','8','\n',
+        1, RFB_SEC_ARD
+    };
+    rw = (mem_rw_t){ .rx = { ard_probe, sizeof(ard_probe), 0 }, .tx_len = 0 };
+    rfb_init(&c);
+    c.read_fn = mem_rw_read; c.write_fn = mem_rw_write; c.io_ctx = &rw;
+    opts.user = NULL; opts.password = "";
+    assert(rfb_connect(&c, &opts) == RFB_RC_NEED_USER_PASS);
+    assert(c.auth_type == RFB_SEC_ARD);
+    rfb_close(&c);
+#endif
+}
+
 int main(void) {
     test_des_and_pw();
     test_keymap();
     test_host_parse();
     test_decoders();
     test_qemu_audio();
+    test_rfb_auth_probes();
 #ifdef HAVE_OPENSSL
     test_ard_roundtrip();
 #endif

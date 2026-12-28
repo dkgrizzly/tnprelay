@@ -20,6 +20,7 @@ Phase 1 (`libtnp`, `panod`, `panotest`, `panosim`) requires only a C11 compiler,
 - Runtime dependency for `Xpano`: `xserver-xorg-core` (`/usr/lib/xorg/Xorg`)
 - Optional build dependencies for `panovnc`: `zlib1g-dev`, `libjpeg-dev` (or `libjpeg62-turbo-dev`), and `libssl-dev` (all auto-detected via `pkg-config`)
 - Optional build dependencies for `panordp`: `freerdp3-dev` and `libwinpr3-dev` (auto-detected via `pkg-config`)
+- Optional build dependencies for `--login-background` PNG/JPEG images in `panovnc` and `panordp`: `libpng-dev` and `libjpeg-dev` (auto-detected via `pkg-config`; falls back to solid black background if absent)
 - Optional runtime dependency for `pano-audio`: `pipewire` plus a session manager (e.g. `wireplumber`). `Xpano` continues gracefully without audio if PipeWire is absent or `--no-audio` is passed.
 
 ```sh
@@ -96,10 +97,18 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
   - **Milestone 2 (Audio + Extended Auth):**
     - Audio (`--audio <auto|qemu|pipewire|none>`, `--no-audio`, `--audio-rate`, `--audio-socket`, `--audio-bin`): supports native RFB QEMU Audio (`-259`, `S16_LE` stereo → noise-shaped G1 EP3 `S8` mono) and automatic fallback to the standalone `pano-audio` PipeWire bridge (`AF_UNIX` `SOCK_SEQPACKET` IPC).
     - Extended Auth: Apple Remote Desktop (`type 30`, DH + MD5 + AES-128-ECB via OpenSSL 3) and Tight security (`type 16`, tunnel/auth capability negotiation + post-`ServerInit` capability handling).
+  - **Interactive Login GUI** (`include/tnp/login_ui.h`, `src/common/login_ui.c`):
+    - Shared with `panordp`. Uses probe-first RFB auth detection so missing credentials prompt locally on the G1 without consuming failed-auth attempts or triggering server timeouts.
+    - Auto-adapts by RFB auth type: compact Password-only card (`460×158` with header, `460×128` with `--no-hostname`) for `VNCAuth`/`TLSVnc`/`X509Vnc`, and Username + Password card (`460×232` / `460×202`) for `VeNCrypt Plain` and `ARD`.
+    - Falls back to the login GUI with the server's error message if CLI/env credentials are rejected (or on connection errors during login flow), exiting with an error only under `--no-hardware` or when USB HID is unavailable. Initializes G1 USB HID for login even with `--view-only` (unless `--no-usb`), then suppresses forwarding once the VNC session starts.
+    - Flags: `--login-gravity <nw|n|ne|e|se|s|sw|w|c>` (default `c`), `--login-margin <N|X,Y>` (default `32,32`), `--login-background <png|jpg>`, and `--no-hostname`.
 
 ```sh
 # Basic VNC connection (EDID negotiation + USB HID + HW cursor + auto audio):
 ./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --port 5900
+
+# Interactive on-screen password prompt with custom background and positioning:
+./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --login-gravity se --login-margin 48,36 --login-background bg.jpg --no-hostname
 
 # Password file + self-signed VeNCrypt TLS:
 ./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --passwd-file ~/.vnc/passwd --tls-insecure
@@ -123,10 +132,17 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
     - Audio flags: `--audio <auto|rdp|pipewire|none>` (default `auto`), `--no-audio`, `--no-mic`, `--audio-rate <48000|44100|22050|8000>`, `--audio-socket <path>`, and `--audio-bin <path>`.
     - Custom FreeRDP 3 `pano` backends for `RDPSND` playback (stereo/mono `S16_LE` resampled and noise-shaped to G1 WM8750BL/EP3 `S8` mono, with volume/mute sync) and `AUDIN` mic capture (G1 EP3 capture resampled to the negotiated RDP PCM format).
     - Optional `--audio pipewire` mode bridges G1 audio to the standalone `pano-audio` daemon over `AF_UNIX` `SOCK_SEQPACKET` IPC (removing static `rdpsnd` when RDP audio is inactive).
+  - **Interactive NLA Login GUI** (`include/tnp/login_ui.h`, `src/common/login_ui.c`):
+    - Shared with `panovnc`. Uses a probe-first `AuthenticateEx` flow: when the RDP server demands NLA and no credentials were supplied, the probe aborts immediately and presents the on-screen login window so the server never times out while the user types.
+    - Supports `DOMAIN\user` syntax in the Username field, rounded sky-blue window with soft blurred label drop shadows, 3-state circular submit button (inactive white outline/arrow, hover/focus yellow fill + black arrow, pressed black fill + yellow outline/arrow), error-pill feedback, and automatic retry on auth failure or connection error.
+    - Flags: `--login-gravity <nw|n|ne|e|se|s|sw|w|c>` (default `c`), `--login-margin <N|X,Y>` (default `32,32`), `--login-background <png|jpg>`, and `--no-hostname`.
 
 ```sh
 # Basic RDP connection (EDID negotiation + USB HID + HW cursor + RDPSND/AUDIN):
 ./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --user alice --passwd-file ~/.rdp/pw
+
+# Interactive NLA login prompt with custom position and background:
+./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --login-gravity se --login-margin 48,36 --login-background bg.jpg --no-hostname
 
 # PipeWire bridge instead of RDP audio channels:
 ./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --audio pipewire --user alice --passwd-file ~/.rdp/pw
@@ -143,8 +159,8 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 
 ## Roadmap
 
-- `panovnc` Milestones 1 & 2 complete (core RFB 3.8, VeNCrypt/ARD/Tight auth, QEMU Audio, PipeWire bridge).
-- `panordp` Milestones 1 & 2 complete (FreeRDP 3 `RDPGFX`/`DISP`, NLA/TLS/cert policies, EP5 HW cursor, USB HID, `RDPSND`/`AUDIN`, PipeWire bridge).
+- `panovnc` Milestones 1 & 2 complete (core RFB 3.8, VeNCrypt/ARD/Tight auth, QEMU Audio, PipeWire bridge, adaptive interactive login GUI).
+- `panordp` Milestones 1 & 2 complete (FreeRDP 3 `RDPGFX`/`DISP`, NLA/TLS/cert policies, EP5 HW cursor, USB HID, `RDPSND`/`AUDIN`, PipeWire bridge, interactive NLA login GUI).
 
 ## Documentation
 

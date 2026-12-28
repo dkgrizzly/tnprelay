@@ -66,9 +66,17 @@ PW_CFLAGS     := $(if $(filter 1,$(HAVE_PIPEWIRE)),$(shell pkg-config --cflags l
 PW_LIBS       := $(if $(filter 1,$(HAVE_PIPEWIRE)),$(shell pkg-config --libs libpipewire-0.3) -lm,)
 
 HAVE_ZLIB    := $(shell pkg-config --exists zlib && echo 1 || echo 0)
+HAVE_LIBPNG  := $(shell pkg-config --exists libpng && echo 1 || echo 0)
 HAVE_LIBJPEG := $(shell pkg-config --exists libjpeg && echo 1 || echo 0)
 HAVE_OPENSSL := $(shell pkg-config --exists openssl && echo 1 || echo 0)
 HAVE_FREERDP3 := $(shell pkg-config --exists freerdp3 freerdp-client3 winpr3 && echo 1 || echo 0)
+
+LOGIN_IMG_CFLAGS := \
+	$(if $(filter 1,$(HAVE_LIBPNG)),-DHAVE_LIBPNG $(shell pkg-config --cflags libpng),) \
+	$(if $(filter 1,$(HAVE_LIBJPEG)),-DHAVE_LIBJPEG $(shell pkg-config --cflags libjpeg),)
+LOGIN_IMG_LIBS := \
+	$(if $(filter 1,$(HAVE_LIBPNG)),$(shell pkg-config --libs libpng),) \
+	$(if $(filter 1,$(HAVE_LIBJPEG)),$(shell pkg-config --libs libjpeg),)
 
 FREERDP_CFLAGS := $(if $(filter 1,$(HAVE_FREERDP3)),$(shell pkg-config --cflags freerdp3 freerdp-client3 winpr3),)
 FREERDP_LIBS   := $(if $(filter 1,$(HAVE_FREERDP3)),$(shell pkg-config --libs freerdp3 freerdp-client3 winpr3),)
@@ -99,6 +107,7 @@ PANORDP_LIB_SRCS := \
 	src/panordp/keymap.c \
 	src/panordp/util.c \
 	src/panordp/audio.c
+LOGIN_UI_OBJ     := $(OBJDIR)/src/common/login_ui.o
 PANORDP_MAIN_OBJ := $(OBJDIR)/src/panordp/main.o
 PANORDP_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANORDP_LIB_SRCS))
 
@@ -209,37 +218,41 @@ $(TEST_AUDIO): $(TEST_AUDIO_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_AUDIO_OBJ) $(LIBTNP) $(LDLIBS) -lm
 
+$(LOGIN_UI_OBJ): src/common/login_ui.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LOGIN_IMG_CFLAGS) -MMD -MP -c -o $@ $<
+
 $(OBJDIR)/src/panovnc/%.o: src/panovnc/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(VNC_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(PANOVNC): $(PANOVNC_MAIN_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP)
+$(PANOVNC): $(PANOVNC_MAIN_OBJ) $(PANOVNC_LIB_OBJS) $(LOGIN_UI_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOVNC_MAIN_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) -lm
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOVNC_MAIN_OBJ) $(PANOVNC_LIB_OBJS) $(LOGIN_UI_OBJ) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) $(LOGIN_IMG_LIBS) -lm
 
 $(TEST_VNC_OBJ): tests/test_vnc.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(VNC_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(TEST_VNC): $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP)
+$(TEST_VNC): $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LOGIN_UI_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) -lm
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LOGIN_UI_OBJ) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) $(LOGIN_IMG_LIBS) -lm
 
 $(PANORDP_MAIN_OBJ): src/panordp/main.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -pthread -Wno-deprecated-declarations $(FREERDP_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(PANORDP): $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP)
+$(PANORDP): $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(FREERDP_LIBS) -lm
+	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(LIBTNP) $(LDLIBS) $(FREERDP_LIBS) $(LOGIN_IMG_LIBS) -lm
 
 $(TEST_RDP_OBJ): tests/test_rdp.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-$(TEST_RDP): $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS)
+$(TEST_RDP): $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LDLIBS) -lm
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(LDLIBS) $(LOGIN_IMG_LIBS) -lm
 
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)

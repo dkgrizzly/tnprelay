@@ -275,11 +275,11 @@ static int tcp_connect(rfb_client_t *c, const char *host, uint16_t port) {
 static int check_security_result(rfb_client_t *c) {
     uint8_t res[4];
     if (rfb_read_exact(c, res, 4) < 0) {
-        return -1;
+        return RFB_RC_ERROR;
     }
     uint32_t status = rfb_get_be32(res);
     if (status == 0u) {
-        return 0;
+        return RFB_RC_OK;
     }
     if (c->minor >= 8u) {
         uint8_t len_b[4];
@@ -289,42 +289,50 @@ static int check_security_result(rfb_client_t *c) {
                 char msg[1024];
                 if (rfb_read_exact(c, (uint8_t *)msg, rlen) == 0) {
                     msg[rlen] = '\0';
+                    size_t take = rlen < sizeof(c->auth_err) - 1u ? rlen : sizeof(c->auth_err) - 1u;
+                    memcpy(c->auth_err, msg, take);
+                    c->auth_err[take] = '\0';
                     rfb_set_err(c, "VNC auth failed: %s", msg);
-                    return -1;
+                    return RFB_RC_AUTH_FAILED;
                 }
             }
         }
     }
+    snprintf(c->auth_err, sizeof(c->auth_err), "Invalid password");
     rfb_set_err(c, "VNC auth failed (status=%u)", (unsigned)status);
-    return -1;
+    return RFB_RC_AUTH_FAILED;
 }
 
 static int do_vnc_auth(rfb_client_t *c, const char *password) {
+    if (!password || !*password) {
+        return RFB_RC_NEED_PASSWORD;
+    }
     uint8_t challenge[16];
     uint8_t response[16];
     if (rfb_read_exact(c, challenge, 16) < 0) {
-        return -1;
+        return RFB_RC_ERROR;
     }
-    vnc_rfb_auth_response(password ? password : "", challenge, response);
+    vnc_rfb_auth_response(password, challenge, response);
     if (rfb_write_all(c, response, 16) < 0) {
-        return -1;
+        return RFB_RC_ERROR;
     }
     memset(response, 0, sizeof(response));
     return check_security_result(c);
 }
 
 static int do_plain_auth(rfb_client_t *c, const char *user, const char *password) {
-    const char *u = user ? user : "";
-    const char *p = password ? password : "";
-    uint32_t ulen = (uint32_t)strlen(u);
-    uint32_t plen = (uint32_t)strlen(p);
+    if (!user || !*user || !password || !*password) {
+        return RFB_RC_NEED_USER_PASS;
+    }
+    uint32_t ulen = (uint32_t)strlen(user);
+    uint32_t plen = (uint32_t)strlen(password);
     uint8_t hdr[8];
     rfb_put_be32(hdr, ulen);
     rfb_put_be32(hdr + 4, plen);
     if (rfb_write_all(c, hdr, 8) < 0 ||
-        (ulen > 0 && rfb_write_all(c, (const uint8_t *)u, ulen) < 0) ||
-        (plen > 0 && rfb_write_all(c, (const uint8_t *)p, plen) < 0)) {
-        return -1;
+        rfb_write_all(c, (const uint8_t *)user, ulen) < 0 ||
+        rfb_write_all(c, (const uint8_t *)password, plen) < 0) {
+        return RFB_RC_ERROR;
     }
     return check_security_result(c);
 }
@@ -503,6 +511,9 @@ done:
 }
 
 static int do_ard_auth(rfb_client_t *c, const char *user, const char *password) {
+    if (!user || !*user || !password || !*password) {
+        return RFB_RC_NEED_USER_PASS;
+    }
     uint8_t hdr[4];
     if (rfb_read_exact(c, hdr, 4) < 0) {
         return -1;
@@ -703,29 +714,40 @@ static int do_vencrypt_auth(rfb_client_t *c, const rfb_connect_opts_t *opts) {
     }
 #else
     (void)have_user;
-    if (have_pw && list_has_u32(subs, count, VENCRYPT_SUB_PLAIN)) {
+    if (list_has_u32(subs, count, VENCRYPT_SUB_PLAIN)) {
         chosen = VENCRYPT_SUB_PLAIN;
+        if (!(have_user && have_pw)) {
+            c->vencrypt_sub = chosen;
+            return RFB_RC_NEED_USER_PASS;
+        }
     }
 #endif
 
     if (chosen == 0u) {
         rfb_set_err(c, "no mutually supported VeNCrypt sub-type");
-        return -1;
+        return RFB_RC_ERROR;
+    }
+    c->vencrypt_sub = chosen;
+    if ((chosen == VENCRYPT_SUB_TLS_VNC || chosen == VENCRYPT_SUB_X509_VNC) && !have_pw) {
+        return RFB_RC_NEED_PASSWORD;
+    }
+    if ((chosen == VENCRYPT_SUB_PLAIN || chosen == VENCRYPT_SUB_TLS_PLAIN ||
+         chosen == VENCRYPT_SUB_X509_PLAIN) && !(have_user && have_pw)) {
+        return RFB_RC_NEED_USER_PASS;
     }
     uint8_t cb[4];
     rfb_put_be32(cb, chosen);
     if (rfb_write_all(c, cb, 4) < 0) {
-        return -1;
+        return RFB_RC_ERROR;
     }
     uint8_t sub_ok = 0;
     if (rfb_read_exact(c, &sub_ok, 1) < 0) {
-        return -1;
+        return RFB_RC_ERROR;
     }
     if (sub_ok != 1u) {
         rfb_set_err(c, "VeNCrypt sub-type %u rejected by server", (unsigned)chosen);
-        return -1;
+        return RFB_RC_ERROR;
     }
-    c->vencrypt_sub = chosen;
 
     if (c->verbose) {
         fprintf(stderr, "panovnc: VeNCrypt sub-type %u negotiated\n", (unsigned)chosen);
@@ -764,16 +786,19 @@ static int do_vencrypt_auth(rfb_client_t *c, const rfb_connect_opts_t *opts) {
 
 int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
     if (!c || !opts || !opts->host || !*opts->host) {
-        return -1;
+        return RFB_RC_ERROR;
     }
+    c->auth_err[0] = '\0';
     snprintf(c->host, sizeof(c->host), "%s", opts->host);
     c->port = opts->port ? opts->port : 5900u;
     c->timeout_ms = (opts->timeout_ms > 0) ? opts->timeout_ms : 10000;
     c->verbose = opts->verbose;
     c->enable_qemu_audio = opts->enable_qemu_audio;
 
-    if (tcp_connect(c, c->host, c->port) < 0) {
-        return -1;
+    if (!c->read_fn) {
+        if (tcp_connect(c, c->host, c->port) < 0) {
+            return RFB_RC_ERROR;
+        }
     }
 
     /* 1. ProtocolVersion */
@@ -865,15 +890,23 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
 #endif
         } else {
             rfb_set_err(c, "no supported RFB security type offered by server");
-            return -1;
+            return RFB_RC_ERROR;
+        }
+        if (chosen_sec == RFB_SEC_VNCAUTH && !have_pw) {
+            c->auth_type = chosen_sec;
+            return RFB_RC_NEED_PASSWORD;
+        }
+        if (chosen_sec == RFB_SEC_ARD && !(have_user && have_pw)) {
+            c->auth_type = chosen_sec;
+            return RFB_RC_NEED_USER_PASS;
         }
         if (rfb_write_all(c, &chosen_sec, 1) < 0) {
-            return -1;
+            return RFB_RC_ERROR;
         }
     }
 
     c->auth_type = chosen_sec;
-    int arc = -1;
+    int arc = RFB_RC_ERROR;
     bool tight_no_res = false;
     switch (chosen_sec) {
     case RFB_SEC_NONE:
@@ -895,11 +928,11 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
 #endif
     default:
         rfb_set_err(c, "unsupported RFB security type %u", (unsigned)chosen_sec);
-        return -1;
+        return RFB_RC_ERROR;
     }
     (void)tight_no_res;
     if (arc < 0) {
-        return -1;
+        return arc;
     }
 
     /* 3. ClientInit & ServerInit */

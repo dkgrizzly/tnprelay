@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "keymap.h"
+#include "tnp/login_ui.h"
 #include "util.h"
 
 #include "tnp/audio.h"
@@ -93,6 +94,11 @@ typedef struct {
     uint32_t    audio_rate;
     const char *audio_socket;
     const char *audio_bin;
+    login_gravity_t login_gravity;
+    int         login_margin_x;
+    int         login_margin_y;
+    const char *login_background;
+    bool        no_hostname;
     int         reconnect_sec;
     int         duration_sec;
     uint64_t    max_frames;
@@ -171,6 +177,13 @@ typedef struct {
     uint64_t             pointer_updates;
     bool                 disp_sent_layout;
 
+    bool                 auth_prompt_needed;
+    bool                 using_ui_creds;
+    char                 ui_domain[128];
+    char                 ui_user[128];
+    char                 ui_pass[128];
+    const char          *cli_password;
+
     pEndPaint            orig_end_paint;
     pDesktopResize       orig_desktop_resize;
     RdpgfxClientContext *gfx_ctx;
@@ -210,6 +223,10 @@ static void usage(const char *prog) {
         "  --audio-rate <hz>      Audio sample rate: 48000|44100|22050|8000 (default: 48000)\n"
         "  --audio-socket <path>  AF_UNIX SOCK_SEQPACKET path for pano-audio\n"
         "  --audio-bin <path>     Path to pano-audio binary\n"
+        "  --login-gravity <g>    Login window position: nw|n|ne|e|se|s|sw|w|c (default: c)\n"
+        "  --login-margin <N|X,Y> Login window edge margin in pixels (default: 32,32)\n"
+        "  --login-background <f> Optional .png or .jpg background for login screen\n"
+        "  --no-hostname          Suppress hostname / IP display in login window\n"
         "  --reconnect <sec>      Reconnect on RDP disconnect after N seconds (default: 0=exit)\n"
         "  --duration <sec>       Exit cleanly after N seconds (testing)\n"
         "  --max-frames <n>       Exit cleanly after N painted frames (testing)\n"
@@ -1644,12 +1661,247 @@ static void shutdown_hardware(app_t *app) {
     app->disp_fb_cap_px = 0u;
 }
 
+enum {
+    RDP_RC_ERROR       = -1,
+    RDP_RC_OK          = 0,
+    RDP_RC_NEED_LOGIN  = 1,
+    RDP_RC_AUTH_FAILED = 2,
+};
+
+static BOOL on_authenticate_ex(freerdp *instance, char **username, char **password,
+                               char **domain, rdp_auth_reason reason) {
+    (void)reason;
+    if (!instance || !instance->context) {
+        return FALSE;
+    }
+    pano_rdp_ctx_t *pctx = (pano_rdp_ctx_t *)instance->context;
+    app_t *app = pctx->app;
+
+    const char *u = NULL;
+    const char *p = NULL;
+    const char *d = NULL;
+
+    if (app->using_ui_creds) {
+        u = app->ui_user;
+        p = app->ui_pass;
+        d = app->ui_domain;
+    } else if (app->cli_password && app->cli_password[0] != '\0') {
+        u = app->opts.user ? app->opts.user : "";
+        p = app->cli_password;
+        d = app->opts.domain ? app->opts.domain : "";
+    } else {
+        app->auth_prompt_needed = true;
+        if (app->opts.verbose) {
+            fprintf(stderr, "panordp: server demanded authentication (reason=%d); opening login UI\n",
+                    (int)reason);
+        }
+        return FALSE;
+    }
+
+    if (username) {
+        free(*username);
+        *username = strdup(u ? u : "");
+    }
+    if (password) {
+        free(*password);
+        *password = strdup(p ? p : "");
+    }
+    if (domain) {
+        free(*domain);
+        *domain = strdup(d ? d : "");
+    }
+    return TRUE;
+}
+
+static bool classify_auth_error(UINT32 err, char *msg_out, size_t msg_cap) {
+    const char *msg = NULL;
+    switch (err) {
+    case FREERDP_ERROR_CONNECT_LOGON_FAILURE:
+    case FREERDP_ERROR_AUTHENTICATION_FAILED:
+        msg = "Invalid username or password";
+        break;
+    case FREERDP_ERROR_CONNECT_PASSWORD_EXPIRED:
+        msg = "Password expired";
+        break;
+    case FREERDP_ERROR_CONNECT_PASSWORD_MUST_CHANGE:
+        msg = "Password must be changed";
+        break;
+    case FREERDP_ERROR_CONNECT_ACCOUNT_LOCKED_OUT:
+        msg = "Account locked out";
+        break;
+    case FREERDP_ERROR_CONNECT_ACCOUNT_DISABLED:
+        msg = "Account disabled";
+        break;
+    case FREERDP_ERROR_CONNECT_ACCOUNT_EXPIRED:
+        msg = "Account expired";
+        break;
+    case FREERDP_ERROR_CONNECT_ACCOUNT_RESTRICTION:
+        msg = "Account restriction";
+        break;
+    default:
+        return false;
+    }
+    if (msg_out && msg_cap > 0u) {
+        snprintf(msg_out, msg_cap, "%s", msg);
+    }
+    return true;
+}
+
+typedef struct {
+    app_t         *app;
+    login_ui_t    *ui;
+    login_action_t action;
+} login_cb_ctx_t;
+
+static void on_login_usb_input(const pano_input_ev_t *ev, void *ctx) {
+    login_cb_ctx_t *lc = (login_cb_ctx_t *)ctx;
+    app_t *app = lc->app;
+    login_ui_t *ui = lc->ui;
+
+    bool leds_changed = false;
+    uint8_t leds = 0u;
+    login_action_t act = login_ui_handle_input(ui, ev, &leds_changed, &leds);
+
+    if (ev->type == PANO_EV_REL_MOTION && app->hw_cursor_active && app->tnp_open) {
+        (void)tnp_cursor_move(&app->tnp, ui->cursor_x, ui->cursor_y, 0, 0, 200);
+    }
+    if (leds_changed && app->usb_active) {
+        (void)tnp_usb_set_kbd_leds(&app->usb, leds, 200);
+    }
+    if (act == LOGIN_ACT_SUBMIT) {
+        lc->action = LOGIN_ACT_SUBMIT;
+    } else if (act == LOGIN_ACT_REDRAW && lc->action == LOGIN_ACT_NONE) {
+        lc->action = LOGIN_ACT_REDRAW;
+    }
+}
+
+static void ensure_login_ui_init(app_t *app, login_ui_t *ui, bool *ui_initialized,
+                                 const char *host_label) {
+    if (*ui_initialized) {
+        return;
+    }
+    login_ui_init(ui, app->disp_w, app->disp_h, host_label,
+                  app->opts.domain, app->opts.user);
+    login_ui_set_position(ui, app->opts.login_gravity,
+                          app->opts.login_margin_x, app->opts.login_margin_y);
+    login_ui_set_show_hostname(ui, !app->opts.no_hostname);
+    if (app->opts.login_background) {
+        if (login_ui_load_background(ui, app->opts.login_background) < 0) {
+            fprintf(stderr, "panordp: warning: failed loading --login-background '%s'\n",
+                    app->opts.login_background);
+        }
+    }
+    *ui_initialized = true;
+}
+
+static bool run_login_ui(app_t *app, login_ui_t *ui) {
+    if (!app->tnp_open || !app->disp_fb) {
+        return false;
+    }
+
+    uint16_t bx = 0u, by = 0u, bw = 0u, bh = 0u;
+    login_ui_card_bounds(ui, &bx, &by, &bw, &bh);
+
+    login_ui_render(ui, app->disp_fb);
+    pthread_mutex_lock(&app->tnp_mu);
+    if (ui->bg_fb) {
+        (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                       app->disp_w, app->disp_w, app->disp_h,
+                                       0u, 0u, app->disp_w, app->disp_h, 4000);
+    } else {
+        clear_g1_screen(app);
+        (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                       app->disp_w, app->disp_w, app->disp_h,
+                                       bx, by, bw, bh, 2000);
+    }
+    if (app->hw_cursor_active) {
+        uint32_t cur[32u * 32u];
+        login_ui_build_cursor_argb32(cur);
+        (void)tnp_cursor_set_argb32(&app->tnp, cur, 32u, 32u, 0, 0, 500);
+        (void)tnp_cursor_move(&app->tnp, ui->cursor_x, ui->cursor_y, 0, 0, 500);
+        app->cursor_x = ui->cursor_x;
+        app->cursor_y = ui->cursor_y;
+        app->hot_x = 0;
+        app->hot_y = 0;
+        app->cursor_visible = true;
+    }
+    pthread_mutex_unlock(&app->tnp_mu);
+    app->vdc_flushes++;
+
+    if (app->opts.verbose) {
+        fprintf(stderr, "panordp: displaying login UI (%ux%u, card=%dx%d+%d+%d, bg=%d)\n",
+                (unsigned)app->disp_w, (unsigned)app->disp_h,
+                ui->card.w, ui->card.h, ui->card.x, ui->card.y,
+                ui->bg_fb ? 1 : 0);
+    }
+
+    uint64_t start_ms = tnp_monotonic_ms();
+    while (!g_stop && !app->irq_exit) {
+        if (app->opts.duration_sec > 0 &&
+            (tnp_monotonic_ms() - start_ms) >= (uint64_t)app->opts.duration_sec * 1000u) {
+            return false;
+        }
+
+        pthread_mutex_lock(&app->tnp_mu);
+        int prc = tnp_session_poll(&app->tnp, 0);
+        pthread_mutex_unlock(&app->tnp_mu);
+        if (prc < 0) {
+            fprintf(stderr, "panordp: TNP session reset by peer\n");
+            app->irq_exit = true;
+            return false;
+        }
+
+        login_cb_ctx_t lc = { .app = app, .ui = ui, .action = LOGIN_ACT_NONE };
+        if (app->usb_active) {
+            pthread_mutex_lock(&app->tnp_mu);
+            (void)tnp_usb_poll_hid(&app->usb, on_login_usb_input, &lc, 200);
+            pthread_mutex_unlock(&app->tnp_mu);
+        }
+
+        if (lc.action == LOGIN_ACT_REDRAW) {
+            login_ui_render(ui, app->disp_fb);
+            pthread_mutex_lock(&app->tnp_mu);
+            int vrc = tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                              app->disp_w, app->disp_w, app->disp_h,
+                                              bx, by, bw, bh, 1000);
+            pthread_mutex_unlock(&app->tnp_mu);
+            if (vrc < 0) app->vdc_errors++;
+            else app->vdc_flushes++;
+        } else if (lc.action == LOGIN_ACT_SUBMIT) {
+            login_ui_set_status(ui, "Connecting...", false);
+            login_ui_render(ui, app->disp_fb);
+            pthread_mutex_lock(&app->tnp_mu);
+            (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb,
+                                           app->disp_w, app->disp_w, app->disp_h,
+                                           bx, by, bw, bh, 1000);
+            pthread_mutex_unlock(&app->tnp_mu);
+            app->vdc_flushes++;
+
+            login_ui_split_user(ui->username,
+                                app->ui_domain, sizeof(app->ui_domain),
+                                app->ui_user, sizeof(app->ui_user));
+            snprintf(app->ui_pass, sizeof(app->ui_pass), "%s", ui->password);
+            app->using_ui_creds = true;
+            return true;
+        }
+
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 4000000L }; /* 4 ms */
+        nanosleep(&ts, NULL);
+    }
+    return false;
+}
+
 static int run_rdp_session(app_t *app, const char *host, uint16_t port,
-                           const char *password, const char *argv0) {
+                           const char *password, const char *argv0,
+                           char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0u) err_msg[0] = '\0';
+    app->auth_prompt_needed = false;
+    app->cli_password = password;
+
     freerdp *instance = freerdp_new();
     if (!instance) {
         fprintf(stderr, "panordp: freerdp_new() failed\n");
-        return -1;
+        return RDP_RC_ERROR;
     }
 
     instance->ContextSize = sizeof(pano_rdp_ctx_t);
@@ -1657,6 +1909,7 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port,
     instance->PreConnect = on_pre_connect;
     instance->PostConnect = on_post_connect;
     instance->PostDisconnect = on_post_disconnect;
+    instance->AuthenticateEx = on_authenticate_ex;
     instance->VerifyCertificateEx = on_verify_cert_ex;
     instance->VerifyChangedCertificateEx = on_verify_changed_cert_ex;
 
@@ -1711,14 +1964,18 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port,
         return -1;
     }
 
-    if (app->opts.user && *app->opts.user) {
-        (void)freerdp_settings_set_string(s, FreeRDP_Username, app->opts.user);
+    const char *eff_user = app->using_ui_creds ? app->ui_user : app->opts.user;
+    const char *eff_domain = app->using_ui_creds ? app->ui_domain : app->opts.domain;
+    const char *eff_pass = app->using_ui_creds ? app->ui_pass : password;
+
+    if (eff_user && *eff_user) {
+        (void)freerdp_settings_set_string(s, FreeRDP_Username, eff_user);
     }
-    if (app->opts.domain && *app->opts.domain) {
-        (void)freerdp_settings_set_string(s, FreeRDP_Domain, app->opts.domain);
+    if (eff_domain && *eff_domain) {
+        (void)freerdp_settings_set_string(s, FreeRDP_Domain, eff_domain);
     }
-    if (password && *password) {
-        (void)freerdp_settings_set_string(s, FreeRDP_Password, password);
+    if (eff_pass && *eff_pass) {
+        (void)freerdp_settings_set_string(s, FreeRDP_Password, eff_pass);
     }
 
     if (use_rdp_audio) {
@@ -1732,10 +1989,6 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port,
         (void)freerdp_client_del_static_channel(s, "rdpsnd");
     }
 
-    if (use_pw_audio && app->audio_active) {
-        start_pipewire_bridge(app, argv0);
-    }
-
     if (app->opts.verbose) {
         fprintf(stderr, "panordp: connecting to %s:%u (nla=%d gfx=%d cert_ignore=%d tofu=%d)...\n",
                 host, (unsigned)port,
@@ -1745,12 +1998,22 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port,
 
     if (!freerdp_connect(instance)) {
         UINT32 err = freerdp_get_last_error(instance->context);
-        fprintf(stderr, "panordp: freerdp_connect(%s:%u) failed: %s (0x%08x)\n",
-                host, (unsigned)port, freerdp_get_last_error_string(err), (unsigned)err);
+        bool need_login = app->auth_prompt_needed;
+        bool auth_failed = classify_auth_error(err, err_msg, err_cap);
+        if (!need_login) {
+            fprintf(stderr, "panordp: freerdp_connect(%s:%u) failed: %s (0x%08x)\n",
+                    host, (unsigned)port, freerdp_get_last_error_string(err), (unsigned)err);
+        }
         freerdp_context_free(instance);
         freerdp_free(instance);
         app->rdp_ctx = NULL;
-        return -1;
+        if (need_login) return RDP_RC_NEED_LOGIN;
+        if (auth_failed) return RDP_RC_AUTH_FAILED;
+        return RDP_RC_ERROR;
+    }
+
+    if (use_pw_audio && app->audio_active) {
+        start_pipewire_bridge(app, argv0);
     }
 
     int rc = 0;
@@ -1891,6 +2154,9 @@ int main(int argc, char **argv) {
     app.rdpsnd_vol_pct = 100u;
     app.opts.audio_mode = PANO_AUD_MODE_AUTO;
     app.opts.audio_rate = TNP_AUDIO_DEFAULT_RATE;
+    app.opts.login_gravity = LOGIN_GRAV_C;
+    app.opts.login_margin_x = 32;
+    app.opts.login_margin_y = 32;
     app.opts.pano_ip = getenv("PANO_IP");
     const char *env_tp = getenv("PANO_TNP_PORT");
     app.opts.tnp_port = (env_tp && *env_tp) ? (uint16_t)atoi(env_tp) : TNP_STREAM_PORT;
@@ -1958,6 +2224,20 @@ int main(int argc, char **argv) {
             app.opts.audio_socket = argv[++i];
         } else if (strcmp(argv[i], "--audio-bin") == 0 && i + 1 < argc) {
             app.opts.audio_bin = argv[++i];
+        } else if (strcmp(argv[i], "--login-gravity") == 0 && i + 1 < argc) {
+            if (!login_parse_gravity(argv[++i], &app.opts.login_gravity)) {
+                fprintf(stderr, "panordp: invalid --login-gravity (use nw|n|ne|e|se|s|sw|w|c)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--login-margin") == 0 && i + 1 < argc) {
+            if (!login_parse_margin(argv[++i], &app.opts.login_margin_x, &app.opts.login_margin_y)) {
+                fprintf(stderr, "panordp: invalid --login-margin (use N or X,Y)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--login-background") == 0 && i + 1 < argc) {
+            app.opts.login_background = argv[++i];
+        } else if (strcmp(argv[i], "--no-hostname") == 0) {
+            app.opts.no_hostname = true;
         } else if (strcmp(argv[i], "--reconnect") == 0 && i + 1 < argc) {
             app.opts.reconnect_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
@@ -2024,9 +2304,59 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char host_label[270];
+    if (port == 3389u) {
+        snprintf(host_label, sizeof(host_label), "%s", host);
+    } else {
+        snprintf(host_label, sizeof(host_label), "%s:%u", host, (unsigned)port);
+    }
+
+    login_ui_t ui;
+    bool ui_initialized = false;
+    bool in_login_flow = false;
     int exit_code = 0;
+
     for (;;) {
-        int rc = run_rdp_session(&app, host, port, password, argv[0]);
+        char err_msg[160];
+        int rc = run_rdp_session(&app, host, port, password, argv[0],
+                                 err_msg, sizeof(err_msg));
+        if (rc == RDP_RC_NEED_LOGIN) {
+            if (app.opts.no_hardware) {
+                fprintf(stderr, "panordp: server requires NLA credentials (none provided)\n");
+                exit_code = 1;
+                break;
+            }
+            ensure_login_ui_init(&app, &ui, &ui_initialized, host_label);
+            in_login_flow = true;
+            login_ui_set_status(&ui, "", false);
+            if (!run_login_ui(&app, &ui)) {
+                break;
+            }
+            continue;
+        }
+        if (rc == RDP_RC_AUTH_FAILED) {
+            if (app.opts.no_hardware) {
+                fprintf(stderr, "panordp: authentication failed: %s\n",
+                        err_msg[0] ? err_msg : "invalid credentials");
+                exit_code = 1;
+                break;
+            }
+            ensure_login_ui_init(&app, &ui, &ui_initialized, host_label);
+            in_login_flow = true;
+            login_ui_clear_password(&ui);
+            login_ui_set_status(&ui, err_msg[0] ? err_msg : "Login failed", true);
+            if (!run_login_ui(&app, &ui)) {
+                break;
+            }
+            continue;
+        }
+        if (rc == RDP_RC_ERROR && in_login_flow && !app.opts.no_hardware && !g_stop && !app.irq_exit) {
+            login_ui_set_status(&ui, "Connection failed - retry", true);
+            if (!run_login_ui(&app, &ui)) {
+                break;
+            }
+            continue;
+        }
         if (rc < 0 && app.opts.reconnect_sec <= 0) {
             exit_code = 1;
             break;
@@ -2037,6 +2367,11 @@ int main(int argc, char **argv) {
         if (app.opts.duration_sec > 0 || app.opts.max_frames > 0) {
             break;
         }
+        if (in_login_flow) {
+            app.using_ui_creds = false;
+            login_ui_clear_password(&ui);
+            memset(app.ui_pass, 0, sizeof(app.ui_pass));
+        }
         if (app.opts.verbose) {
             fprintf(stderr, "panordp: reconnecting in %d s...\n", app.opts.reconnect_sec);
         }
@@ -2046,6 +2381,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (ui_initialized) {
+        login_ui_free(&ui);
+    }
+    memset(app.ui_pass, 0, sizeof(app.ui_pass));
+    if (app.opts.verbose && app.tnp_open) {
+        fprintf(stderr, "panordp: exit summary vdc_flushes=%lu vdc_err=%lu\n",
+                (unsigned long)app.vdc_flushes, (unsigned long)app.vdc_errors);
+    }
     shutdown_hardware(&app);
     pthread_mutex_destroy(&app.audio_mu);
     pthread_mutex_destroy(&app.tnp_mu);
