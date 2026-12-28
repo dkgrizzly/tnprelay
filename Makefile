@@ -65,10 +65,31 @@ HAVE_PIPEWIRE := $(shell pkg-config --exists libpipewire-0.3 && echo 1 || echo 0
 PW_CFLAGS     := $(if $(filter 1,$(HAVE_PIPEWIRE)),$(shell pkg-config --cflags libpipewire-0.3),)
 PW_LIBS       := $(if $(filter 1,$(HAVE_PIPEWIRE)),$(shell pkg-config --libs libpipewire-0.3) -lm,)
 
+HAVE_ZLIB    := $(shell pkg-config --exists zlib && echo 1 || echo 0)
+HAVE_LIBJPEG := $(shell pkg-config --exists libjpeg && echo 1 || echo 0)
+HAVE_OPENSSL := $(shell pkg-config --exists openssl && echo 1 || echo 0)
+
+VNC_CFLAGS := \
+	$(if $(filter 1,$(HAVE_ZLIB)),-DHAVE_ZLIB $(shell pkg-config --cflags zlib),) \
+	$(if $(filter 1,$(HAVE_LIBJPEG)),-DHAVE_LIBJPEG $(shell pkg-config --cflags libjpeg),) \
+	$(if $(filter 1,$(HAVE_OPENSSL)),-DHAVE_OPENSSL $(shell pkg-config --cflags openssl),)
+VNC_LIBS := \
+	$(if $(filter 1,$(HAVE_ZLIB)),$(shell pkg-config --libs zlib),) \
+	$(if $(filter 1,$(HAVE_LIBJPEG)),$(shell pkg-config --libs libjpeg),) \
+	$(if $(filter 1,$(HAVE_OPENSSL)),$(shell pkg-config --libs openssl),)
+
 PANOTEST_SRCS := src/panotest/main.c
 PANOSIM_SRCS  := src/panosim/main.c
 XPANO_SRCS    := src/xpano/main.c
 PANOAUDIO_OBJ := $(OBJDIR)/src/panoaudio/main.o
+
+PANOVNC_LIB_SRCS := \
+	src/panovnc/des.c \
+	src/panovnc/keymap.c \
+	src/panovnc/rfb_io.c \
+	src/panovnc/rfb_decode.c
+PANOVNC_MAIN_OBJ := $(OBJDIR)/src/panovnc/main.o
+PANOVNC_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOVNC_LIB_SRCS))
 
 LIBTNP_OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(LIBTNP_SRCS))
 PANOD_OBJS    := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOD_SRCS))
@@ -83,6 +104,7 @@ TEST_CONFIG_OBJ := $(OBJDIR)/tests/test_config.o
 TEST_VDC_OBJ    := $(OBJDIR)/tests/test_vdc.o
 TEST_USB_OBJ    := $(OBJDIR)/tests/test_usb.o
 TEST_AUDIO_OBJ  := $(OBJDIR)/tests/test_audio.o
+TEST_VNC_OBJ    := $(OBJDIR)/tests/test_vnc.o
 PANOD_LIB_OBJS  := $(filter-out $(OBJDIR)/src/panod/main.o,$(PANOD_OBJS))
 
 LIBTNP         := $(BUILD)/libtnp.a
@@ -91,6 +113,7 @@ PANOTEST       := $(BUILD)/panotest
 PANOSIM        := $(BUILD)/panosim
 XPANO          := $(BUILD)/Xpano
 PANO_AUDIO     := $(BUILD)/pano-audio
+PANOVNC        := $(BUILD)/panovnc
 PANO_DRV       := $(BUILD)/xorg/drivers/pano_drv.so
 PANO_INPUT_DRV := $(BUILD)/xorg/input/panoinput_drv.so
 TEST_CODEC     := $(BUILD)/test_codec
@@ -98,10 +121,11 @@ TEST_CONFIG    := $(BUILD)/test_config
 TEST_VDC       := $(BUILD)/test_vdc
 TEST_USB       := $(BUILD)/test_usb
 TEST_AUDIO     := $(BUILD)/test_audio
+TEST_VNC       := $(BUILD)/test_vnc
 
 .PHONY: all test install clean
 
-all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANO_DRV) $(PANO_INPUT_DRV) $(if $(filter 1,$(HAVE_PIPEWIRE)),$(PANO_AUDIO),)
+all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANOVNC) $(PANO_DRV) $(PANO_INPUT_DRV) $(if $(filter 1,$(HAVE_PIPEWIRE)),$(PANO_AUDIO),)
 
 $(LIBTNP): $(LIBTNP_OBJS)
 	@mkdir -p $(dir $@)
@@ -171,18 +195,35 @@ $(TEST_AUDIO): $(TEST_AUDIO_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_AUDIO_OBJ) $(LIBTNP) $(LDLIBS) -lm
 
+$(OBJDIR)/src/panovnc/%.o: src/panovnc/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(VNC_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANOVNC): $(PANOVNC_MAIN_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOVNC_MAIN_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) -lm
+
+$(TEST_VNC_OBJ): tests/test_vnc.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(VNC_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(TEST_VNC): $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_VNC_OBJ) $(PANOVNC_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(VNC_LIBS) -lm
+
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 -include $(shell find $(OBJDIR) -name '*.d' 2>/dev/null)
 
-test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO)
+test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO) $(TEST_VNC)
 	./$(TEST_CODEC)
 	./$(TEST_CONFIG)
 	./$(TEST_VDC)
 	./$(TEST_USB)
 	./$(TEST_AUDIO)
+	./$(TEST_VNC)
 	./tests/run_integration.sh
 
 install: all
@@ -191,6 +232,7 @@ install: all
 	install -m 0755 $(PANOTEST) $(DESTDIR)$(BINDIR)/panotest
 	install -m 0755 $(PANOSIM) $(DESTDIR)$(BINDIR)/panosim
 	install -m 0755 $(XPANO) $(DESTDIR)$(BINDIR)/Xpano
+	install -m 0755 $(PANOVNC) $(DESTDIR)$(BINDIR)/panovnc
 	$(if $(filter 1,$(HAVE_PIPEWIRE)),install -m 0755 $(PANO_AUDIO) $(DESTDIR)$(BINDIR)/pano-audio,)
 	install -m 0755 $(PANO_DRV) $(DESTDIR)$(XORG_MODDIR)/drivers/pano_drv.so
 	install -m 0755 $(PANO_INPUT_DRV) $(DESTDIR)$(XORG_MODDIR)/input/panoinput_drv.so

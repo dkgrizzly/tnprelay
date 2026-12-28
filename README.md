@@ -18,6 +18,7 @@ Phase 1 (`libtnp`, `panod`, `panotest`, `panosim`) requires only a C11 compiler,
 - Build dependencies: `pkg-config`, `libpixman-1-dev`, and `x11proto-dev` (`xproto`)
 - Optional build dependency for `pano-audio` (PipeWire relay): `libpipewire-0.3-dev` (auto-detected via `pkg-config`)
 - Runtime dependency for `Xpano`: `xserver-xorg-core` (`/usr/lib/xorg/Xorg`)
+- Optional build dependencies for `panovnc`: `zlib1g-dev`, `libjpeg-dev` (or `libjpeg62-turbo-dev`), and `libssl-dev` (all auto-detected via `pkg-config`)
 - Optional runtime dependency for `pano-audio`: `pipewire` plus a session manager (e.g. `wireplumber`). `Xpano` continues gracefully without audio if PipeWire is absent or `--no-audio` is passed.
 
 ```sh
@@ -83,9 +84,30 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 ./build/Xpano --no-hardware --geometry 800x600 --exec true
 ```
 
+## Phase 3 Components
+
+- **`panovnc`** (`src/panovnc/`): Clean-room C11 VNC (RFB 3.3/3.7/3.8) → TNP relay for stock Pano Logic G1 clients (strictly guarded by `cfg[0x00] == TNP_BOARD_G1`):
+  - **Milestone 1 (Core Video, TLS, Input):**
+    - Auth/TLS: `None`, `VNCAuth` (pure C11 DES-ECB, plaintext or 8-/16-byte `vncpasswd` `--passwd-file`, or `$PANO_VNC_PASSWORD`), and `VeNCrypt 0.2` (`X509*` verified via system CA + optional `--ca-file` + host/IP check, `--tls-insecure` opt-out, plus anonymous `TLS*` and `Plain` via OpenSSL).
+    - Encodings: `Raw`, `CopyRect` (overlap-safe + direct `tnp_vdc_mem_blit()`), `RRE`, `Hextile`, `ZRLE` (`zlib`), `Tight` (Fill, Copy/Palette/Gradient, JPEG via `libjpeg`), `RichCursor` (G1 EP5 32×32 ARGB HW cursor), `DesktopSize`, `ExtendedDesktopSize`, `QEMU Extended Key Event`, and `Fence`.
+    - Resolution negotiation: G1 EDID preferred (or `--geometry` override, `1024×768` fallback) → request remote `SetDesktopSize` if `ExtendedDesktopSize` supported → switch G1 preset timing if supported → centered letterbox fallback.
+    - Input: G1 ISP1760 USB HID polling, US QWERTY KeySym + QEMU XT scancodes, Caps/Num/Scroll Lock LED sync, scroll buttons, and clean exit on disconnect or Pano button (`--reconnect <sec>` optional).
+
+```sh
+# Basic VNC connection (EDID negotiation + USB HID + HW cursor):
+./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --port 5900
+
+# Password file + self-signed VeNCrypt TLS:
+./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --passwd-file ~/.vnc/passwd --tls-insecure
+
+# Offline smoke test (no Pano hardware):
+./build/panovnc --no-hardware --host 127.0.0.1:59 --max-frames 1 --verbose
+```
+
 ## Roadmap
 
-- Follow-up relays: `panovnc` and `panordp`, dispatched directly from `/etc/panologic/devices.conf`.
+- `panovnc` Milestone 1 complete; **Milestone 2** next: QEMU Audio (`-259`), PipeWire bridge (`pano-audio`), Apple ARD (`type 30`), and Tight (`type 16`) authentication.
+- Follow-up relay: `panordp`, dispatched directly from `/etc/panologic/devices.conf`.
 
 ## Documentation
 
