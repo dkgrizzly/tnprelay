@@ -1,0 +1,36 @@
+# Pano Logic TNP discovery & dispatch daemon configuration
+# Default location: /etc/panologic/discovery.conf
+
+[discovery]
+# Device dispatch table (strict MAC lookup, [default] fallback, no inheritance)
+devices = /etc/panologic/devices.conf
+
+# Comma-separated interface names, or "all" for all UP non-loopback IPv4 interfaces
+interfaces = all
+
+# Optional comma-separated unicast IPv4 addresses or CIDRs for routed subnets
+# Example: targets = 10.20.0.50, 10.20.1.0/28
+targets =
+
+# UDP source port for discovery probes (stock Pano expects 8320 -> 8321)
+discover_src_port = 8320
+tnp_port = 8321
+
+# Timing parameters (milliseconds)
+poll_interval_ms = 2000
+probe_timeout_ms = 500
+offline_timeout_ms = 15000
+backoff_initial_ms = 1000
+backoff_max_ms = 30000
+healthy_uptime_ms = 10000
+stop_grace_ms = 3000
+
+# Automatically reload devices.conf via inotify in addition to SIGHUP
+watch_devices = true
+
+# Optional default user/group privilege drop for spawned relays
+user =
+group =
+
+# error | warn | info | debug
+log_level = info

@@ -1,0 +1,10 @@
+build/
+*.o
+*.a
+*.d
+*.log
+*.pid
+tmp/
+.DS_Store
+*~
+*.swp

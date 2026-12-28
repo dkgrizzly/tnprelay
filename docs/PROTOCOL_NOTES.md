@@ -1,0 +1,123 @@
+# TNP Protocol Notes (Live G2 Hardware & `progfpga_multiboot`)
+
+This document records verified observations from:
+1. Live testing against a stock **Pano Logic G2 Rev B**.
+2. Static analysis of the unstripped `series2/lx150/progfpga_multiboot` binary from `skiphansen/pano_progfpga`.
+
+---
+
+## 1. Live Stock Pano G2 Rev B Findings
+
+Unit identity read over TNP (`UDP 8320 -> 8321` discovery and ephemeral-port stream session):
+
+| Register | Value | Meaning |
+| --- | --- | --- |
+| `Cfg 0x00` | `0x08010000` | Pano G2 Rev B (`XC6SLX150`) |
+| `Cfg 0x01` | `0x08010014` | FPGA revision (`0x0801` / minor `20`) |
+| `Cfg 0x04..0x07` | `0x34333231, 0x38373635, 0x322d4339, 0x30434c50` | Serial `123456789C-2PLC0` (bytes reversed per 32-bit word) |
+| `Cfg 0x10..0x11` | `0x0000001c, 0x02aabbcc` | MAC `00:1c:02:aa:bb:cc` |
+| `Cfg 0x12` | `0x0a000002` | IP `10.0.0.2` |
+| `Cfg 0x13` | `0xffffff00` | Netmask `255.255.255.0` |
+| `Cfg 0x16` | `0x0a000001` | Gateway `10.0.0.1` |
+| `Cfg 0x18` | `0x0a000003` | Last peer IP `10.0.0.3` |
+| `Cfg 0x27` | `0x00000000` | Watchdog disabled |
+| `Cfg 0x28` | `0x00000008` | Discovery reply mask |
+| `Cfg 0x30` | `0x0000000f` | `ncp_ctrl` |
+
+### Verified Working Behavior
+- **Discovery (`UDP 8320 -> 8321`):** `panod` discovered the G2 in ~1 ms via broadcast discovery and decoded board ID, revision, MAC, and serial.
+- **Stream sessions:** Ephemeral host UDP source ports work directly to `<g2-ip>:8321` with `SYN` / `SYN+ACK` / `ACK` / `RST`.
+- **EDID over I2C (`0x6000..0x6010`):** Successfully read and validated the full 128-byte EDID from the IP-KVM (`1920x1080 @ 60.0 Hz`, pixel clock `148.50 MHz`).
+- **Connectionless `DGRAM MemRead(0x00ff)`:** Stock G2 **does not respond** to `DGRAM MemRead`. `panod` timed out twice as designed and cleanly fell back to the idle TNP session button watcher, sending `RST` on shutdown.
+
+### Memory Map & Boot Defaults Observed
+- **Unmapped register signature:** Reading unmapped addresses in `mem` space returns `0xdeadXXXX` (where `XXXX` mirrors the low address bits, e.g., `0x6001 -> 0xdead0601`).
+- **CFG `0x80..0xfe`:** All zero on stock G2 Rev B.
+
+#### Verified G2 Rev B EP0 Memory Map (`0x0000..0xffff`)
+| Range | Default / R/W Notes | Function / Findings |
+| --- | --- | --- |
+| `0x0002` | `0x0` | NumLock indicator. |
+| `0x0010..0x0011` | `0x0010 = 0x00010000` (`rw=0x00010101`) | Legacy G1 ICS307 bit-bang. **Not wired to CH7301C I2C on G2:** driving `bit 0 = 1` then setting `bit 16 = 1` reads `1` immediately in `0x0011` and decays to `0` within 50 ms (floating/unconnected pin). |
+| `0x0014` | `0x0` (`rw=0x00000001`) | 1-bit RW control register. Tested `0x0014=1` with `0x3001=3`/`0x3801=3` — no effect on KVM HDMI, USB HID, or I2C visibility of `0x76`/`0x75`. |
+| `0x0015` | `0x000000ff` (8-bit RO) | Master clock/PLL lock status. Bit 2 (`0x04`) tracks `0xa000` lock; bit 3 (`0x08`) tracks `0xa001` lock. |
+| `0x00b0..0x00bf` | — | **DO NOT WRITE** — pinpointed `0x00b0`: writing `1` drops Ethernet / stalls subsequent EP0 reads until power cycle (likely board/PHY reset). |
+| `0x00d0..0x00d5` | `0x00d0` (`rw=0x00000303`), `0x00d1` (`rw=0x1fff1fff`), `0x00d3 = 0x00010001` (`rw=0x0fff0fff`), `0x00d5 = 0x0000000a` (`rw=0x000000ff`) | Dual-channel registers (unidentified; writing `0x00d0=0x303`, `0x00d1=0x10001` with `0x3001=3` left RO `0x00d2`/`0x00d4`, `0x3020..0x3022`, and KVM HDMI/HID unchanged). |
+| `0x00e0..0x00e9` | `0x00e1`/`0x00e3`/`0x00e5` (`rw=0x007f007f`), `0x00e7`/`0x00e8`/`0x00e9` (`rw=0x3fff3fff`) | Even addresses `0x00e0`/`0x00e2`/`0x00e4`/`0x00e6` are RO `0` (writing `0x7f007f`/`0x10001` with `0x3001=3` left RO regs and KVM HDMI/HID unchanged). |
+| `0x00f0..0x00f6` | `0x00f0 = 0x1` (`[7:0]` RO), `0x00f1 = 0x2` (`rw=0x1`), `0x00f2..0x00f4`/`0x00f6` (`rw=0xffffffff`), `0x00f5 = 0x0001ffff` (`rw=0x0001ffff`) | **WARNING:** `mem[0x00f0]` bit 8 (`0x100`) reboots board into golden image. Tested `0x00f1=1`, `0x00f5=0`, and individual bit clears `0..16` of `0x00f5` — no effect on clock locks (`0x0015`), KVM HDMI/HID, or I2C visibility of `0x76`/`0x75`. |
+| `0x0100..0x0105` | `0x0100`/`0x0103` (`rw=0xbfff3fff`), `0x0101`/`0x0102`/`0x0104` (`rw=0x3fff3fff`), `0x0105 = 0x40000000` (`rw=0x3fff3fff`) | Two symmetric 3-register channels; `0x0105[31:30]` is a 2-state latch (`0x40000000` -> writing `0xc0000000` switches to `0x80000000`, which latches across `0x40000000` and resets to `0x40000000` on `0x00000000`; `0x0106..0x010f` alias `0x0105`), consistent with a dual-channel/double-buffer control block. Setting `0x0100`/`0x0103` bit 31 with `0x3001=3` had no effect on KVM HDMI. |
+| `0x0200..0x0202` | `0x0200 = 0x00001000` (`rw=0xffffcfff`, `[13:12]` RO `0x1000`); `0x0201` low 16 RW / high 16 RO (mirrored at `0x0202`) | **Marvell 88E1119R Ethernet PHY MDIO controller.** Writing `0x0200 = 0x80000002` reads PHY Reg 0 (`BMCR` `0x1140` shifted left by 1 + turnaround bit = `0x2281`). Writing `0x0200 = 0x80000000` writes `0x0000` to PHY Reg 0 and drops Gigabit Ethernet. **Do not write `0x0200`.** |
+| `0x1000..0x102f`, `0x1800..0x182f` | `0x1000 = 0x0` (RO after enable/reset; `0x1` on earlier snapshot), `0x1001` (`rw=0x13`), `0x1003..0x100f = 0x80`, `0x1803..0x180f = 0x80` | Dual symmetric VDC 1.5 instances (`0x1000` and `0x1800`; `0x1001 = 0x23` in G1; `0x1100..0x1700` read `0xaa`). |
+| `0x2000..0x2003` | `0x2000 = 0x0000000f`, `0x2001 = 0x01018080`, `0x2002 = 0x00010101`, `0x2003 = 0x01307c1f` | Spartan-6 MCB DDR2 (not G1 LPDDR; `0x2004..0x2040` read `0`). |
+| `0x3000..0x30ff`, `0x3800..0x38ff` | Both default to 800×600 @ 60 Hz (`0x40f, 0x31f, 0x257, 0x359, 0x3d1, 0x27e, 0x284, 0x299`); writable: `0x3000..0x3009`, `0x300c`, `0x3023` (`rw=0x7`), `0x3024`/`0x3025` (`rw=0x00ffffff`) | **Dual Display Timing Generators** (Display 0 at `0x3000`, Display 1 at `0x3800`). `0x300a`/`0x300b` read back as `0x3009`. `0x3024`/`0x3025` (mirrored at `0x3824`/`0x3825`) are two 24-bit RGB registers (setting them had no effect on KVM HDMI); `0x3026..0x30ff` are RO `0`. `0x3100..0x37ff` reads `0x1` when Display 0 is disabled (`0x3001=0`) and `0x0` when enabled (`0x3001=3`). `0x3022` (CRC) remained `0` during test-pattern mode. |
+| `0x4000..0x4007` | `0x08000000, 0x0, 0x1, 0x0, 0x0, 0x5, 0x0, 0x0` | Audio control. |
+| `0x5000..0x5fff` | — | SPI Flash — **DO NOT READ OR WRITE** during scans (reading `0x5100` stalls EP0 until power cycle). |
+| `0x6000..0x6011`, `0x6014..0x6025` | `0x6000 = 0x00a1a060`, `0x6014 = 0x00a5a460`; `0x6026..0x6fff` unmapped (`0xdead`) | **Two Pano I2C Masters** (see details below). |
+| `0x7000..0x7fff` | — | RSA/Crypto — **DO NOT TOUCH**. |
+| `0x8000..0x80ff` | `0x8000 = 0x1`, `0x8001 = 0x5` | LEDs (`0x8100..0x8f00` read `0x1`). |
+| `0x9000..0x9003` | `0x9000` (`rw=0xffffffff`), `0x9001` (`rw=0xffffffff`), `0x9002` (RO `0`) | Appears to be a 2-arg + command + blocking-read engine. **DO NOT WRITE `0x9002`** (stalls EP0 without TNP ACK) and **DO NOT READ `0x9003` or `0x9004`** (stalls EP0 until power cycle). |
+| `0xa000..0xa002` | `0xa000 = 0x000011cf` (`rw=0x2fff`), `0xa001 = 0x000011cf` (`rw=0x3fff`), `0xa002` readback `0x3c` | **Dual Pixel Clock Generators.** `0xa000` (Display 0) bit 12 is RO `LOCKED` (coupled to `0x0015` bit 2). `0xa001` (Display 1) bit 12 tracks `LOCKED` (coupled to `0x0015` bit 3). `0xa002` is 6-bit clock control/reset with inverted active-low bits: writing `0x00` restores `0x3c` and locks both clocks; writing `0x3c` unlocks both clocks and drops `0x0015` to `0xf3`. |
+| `0xb000..0xffff` | — | Unacked bus slots (`0xb000` and `0xc000` stall EP0 until power cycle — **DO NOT READ**). |
+
+#### Pano G2 I2C Controllers (`0x6000..0x6011` & `0x6014..0x6025`)
+Control word layout matches `tnptest.cc`: `[28:20]` byte count, `[19:8]` clkdiv, `[7:5]` mux, `[4]` `addr1_valid`, `[3]` `addr0_valid`, `[2]` `segment_valid`, `[1]` read/write, `[0]` start.
+- **Status register (`0x6010` / `0x6024`):** `bit 0` (`0x01`) = write done/idle, `bit 2` (`0x04`) = busy/in-progress, `bit 3` (`0x08`) = read data ready.
+- **Supported modes:** `0x1f` (EDID read with segment) and split `0x11` (write) + `0x13` (read) work cleanly. Mode `0x1b` (`addr1+addr0`, no segment) is unsupported and returns `0xdead0608`.
+- **Bus 0 (`0x6000`, default `0x00a1a060`):**
+  - `bit 5 = 0` (`mux = 0, 2, 4, 6`): `DDC1` (`C14`/`C17`). A 7-bit read scan found `0x3a` and `0x50` (KVM EDID).
+  - `bit 5 = 1` (`mux = 1, 3, 5, 7`): Wolfson WM8750 (`U17`). Clean test of `mux = 7` returned `st=0x8, d=0xff` for `0x76`/`0x75`/`0x50`, confirming only `bit 5` (`0x20`) selects the bus mux.
+  - `0x6011` (`rw=0xffffffff`): setting bit 0 clears/zeros `0x6008` reads.
+- **Bus 1 (`0x6014`, default `0x00a5a460`):**
+  - `bit 5 = 0` (`mux = 0, 2, 4, 6`): `DDC2` (`AA21`/`AB19`, micro-HDMI, empty when unplugged).
+  - `bit 5 = 1` (`mux = 1, 3`): inactive — does not start (`st=0x00`) and hangs subsequent bus 1 accesses until power cycle.
+  - `0x6025` (`rw=0xffffffff`): setting bit 0 clears/zeros `0x601c` reads.
+
+### G2 DVI Output Gap
+- `panotest --mode pattern` (`0x3001 = 2` -> readback `2` -> `0x3001 = 3`), `--set-timing` (`0x3002..0x300c`), and `--mode vdc-bars` (`0x1001 = 0x23` + Endpoint 1 commands) were all accepted and ACKed over TNP, **but the IP-KVM still reported `hdmi.signal: false` (`no_signal`)**.
+- Static analysis of `series2/lx150/progfpga_multiboot` confirms its `VideoDisplayDriver` only handles **G1** board families (`0x20000`/`0x40000`), using an external ICS307 clock synthesizer (`0x0010`) and analog VGA.
+- Per `tomverbeure/panologic-g2` `Pano.ucf`, both **Chrontel CH7301C** DVI transmitters (`0x76` DVI, `0x75` micro-HDMI) share **`V_SPC` (`E8`) / `V_SPD` (`D9`)** with active-low resets **`V1_RESET_N` (`C15`)** and **`V2_RESET_N` (`W18`)**, and boot powered down until woken via I2C register `0x49`.
+- Targeted CH7301C ID probes (`0x4a`/`0x4b`) and full datasheet init sequences (`0x49=0xc0`, `0x21=0x09`, `0x33=0x08`, `0x34=0x16`, `0x36=0x60`, `0x1c=0x00`, `0x1d=0x47`, `0x1f=0x80`, `0x48=0x18`/`0x19`) over `0x6000` (`mux=0,1`) and `0x6014` (`mux=0`), plus checks of `0x6011`/`0x6025`, `0x600c[31:29]`, `0x0010`/`0x0011`, `0x0014`, `0x00d0`, and `0xa002`, confirmed that **neither `0x6000` nor `0x6014` (`mux=0`) exposes `V_SPC`/`V_SPD`**, and KVM remained `hdmi.signal: false`.
+- Determining how stock G2 firmware exposes `V_SPC`/`V_SPD` + `V1_RESET_N`/`V2_RESET_N` (and the SMSC USB3300 ULPI PHY) requires either a PanoSystem 4.x/5.x Pano Direct Service binary, a G2 PCAP from a working host, or switching to open-source G2 gateware.
+
+### Critical G2 USB Warning
+- Stock **G2** hardware uses an SMSC USB3300 ULPI PHY + USB2514 hub (**no** NXP ISP1760 controller).
+- On the live G2, `mem[0x00f0]` reads `0x0` both before and after writing `0x1`.
+- **DO NOT send G1 `ISP1760` Endpoint 4 `ReadRequest` (`0x31 ...`) packets to a G2.** On our test unit, those reads returned no reply and subsequent scans stalled the G2's EP0/DGRAM response pipeline: the board still replied to TNP `SYN` with `SYN+ACK` (`01c3221000000000`), but `DGRAM` discovery and `EP0` reads timed out until a physical power cycle.
+
+---
+
+## 2. Decoded G1 Endpoint 4 (`ISP1760Driver`) Wire Format
+
+Extracted from unstripped symbols/disassembly of `series2/lx150/progfpga_multiboot` (applies to **G1 / ISP1760** hardware; G2 USB protocol requires separate verification against Pano Direct Service / G2 PCAP):
+
+### Host -> Pano (Endpoint 4)
+
+#### `ReadRequest` (6 bytes)
+| Byte(s) | Field |
+| --- | --- |
+| 0 | `0x30 \| (((byte_len + 3) >> 2) & 0x0F)` (word count field; `0x31` for 4-byte read) |
+| 1–3 | 24-bit big-endian **16-bit word address** (`byte_addr >> 1`, masked to bit 16 in byte 1) |
+| 4–5 | 16-bit big-endian `seqNum` |
+
+#### `Write` (6 + `padded_len` bytes)
+| Byte(s) | Field |
+| --- | --- |
+| 0 | `0x40` |
+| 1–3 | 24-bit big-endian **16-bit word address** (`byte_addr >> 1`, masked to bit 16 in byte 1) |
+| 4–5 | `0x00, 0x00` |
+| 6+ | Data padded to 4-byte boundary, each 32-bit word byte-swapped (`htonl`) |
+
+### Pano -> Host (Endpoint 4)
+
+Dispatch is on `(byte[0] >> 4) & 0x0F`:
+
+| High Nibble | Class | Notes |
+| --- | --- | --- |
+| `0x5` | `ReadResponse` | 6-byte header (word addr in bytes 1–3, `seqNum` in bytes 4–5) + big-endian 32-bit words (`ntohl`) |
+| `0x7` | `PtdCompletion` | Completed ISP1760 PTD notification |
+| `0x8` | `GeneralCompletion` | General USB transfer completion |
+| `0x9` | `MouseNotification` | Client-parsed HID mouse notification |
+
+### G1 `usbInit()` Sequence (`progfpga_multiboot`)
+1. `EP0` `mem[0x00f0] = 0` (read back), then `mem[0x00f0] = 1` (read back) to release ISP1760 reset.
+2. `EP4` writes: `0x300 = 0` (`HW_MODE`), `0x134 = 0xffffffff`, `0x144 = 0xffffffff`, `0x154 = 0xffffffff`, `0x130 = 0`, `0x140 = 0`, `0x150 = 0`, `0x30c = 1` (`SW_RESET`).

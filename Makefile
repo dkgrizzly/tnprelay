@@ -1,0 +1,178 @@
+PREFIX  ?= /usr/local
+DESTDIR ?=
+BINDIR  ?= $(PREFIX)/bin
+SBINDIR ?= $(PREFIX)/sbin
+SYSCONFDIR ?= /etc/panologic
+XORG_MODDIR ?= $(PREFIX)/lib/xorg/modules
+
+CC      ?= cc
+AR      ?= ar
+CFLAGS  ?= -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
+           -Wall -Wextra -Werror -O2 -g -Iinclude
+LDFLAGS ?=
+LDLIBS  ?=
+
+XSERVER_DIR := third_party/xserver
+XORG_CFLAGS := -std=gnu11 -pthread -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+               -O2 -g -fPIC \
+               -Iinclude \
+               -Isrc/xpano/xorg_compat \
+               -isystem $(XSERVER_DIR)/include \
+               -isystem $(XSERVER_DIR)/hw/xfree86/common \
+               -isystem $(XSERVER_DIR)/hw/xfree86/os-support \
+               -isystem $(XSERVER_DIR)/hw/xfree86/os-support/bus \
+               -isystem $(XSERVER_DIR)/hw/xfree86/ramdac \
+               -isystem $(XSERVER_DIR)/hw/xfree86/parser \
+               -isystem $(XSERVER_DIR)/hw/xfree86/ddc \
+               -isystem $(XSERVER_DIR)/hw/xfree86/i2c \
+               -isystem $(XSERVER_DIR)/hw/xfree86/modes \
+               -isystem $(XSERVER_DIR)/fb \
+               -isystem $(XSERVER_DIR)/mi \
+               -isystem $(XSERVER_DIR)/miext/damage \
+               -isystem $(XSERVER_DIR)/miext/shadow \
+               -isystem $(XSERVER_DIR)/present \
+               -isystem $(XSERVER_DIR)/composite \
+               -isystem $(XSERVER_DIR)/xfixes \
+               -isystem $(XSERVER_DIR)/render \
+               -isystem $(XSERVER_DIR)/randr \
+               -isystem $(XSERVER_DIR)/Xext \
+               -isystem $(XSERVER_DIR)/Xi \
+               $(shell pkg-config --cflags pixman-1 xproto 2>/dev/null)
+
+BUILD   := build
+OBJDIR  := $(BUILD)/obj
+
+LIBTNP_SRCS := \
+	src/libtnp/codec.c \
+	src/libtnp/session.c \
+	src/libtnp/discover.c \
+	src/libtnp/led.c \
+	src/libtnp/edid.c \
+	src/libtnp/video.c \
+	src/libtnp/usb.c
+
+PANOD_SRCS := \
+	src/panod/main.c \
+	src/panod/log.c \
+	src/panod/config.c \
+	src/panod/devices.c \
+	src/panod/argv.c \
+	src/panod/discover.c \
+	src/panod/supervisor.c
+
+PANOTEST_SRCS := src/panotest/main.c
+PANOSIM_SRCS  := src/panosim/main.c
+XPANO_SRCS    := src/xpano/main.c
+
+LIBTNP_OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(LIBTNP_SRCS))
+PANOD_OBJS    := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOD_SRCS))
+PANOTEST_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOTEST_SRCS))
+PANOSIM_OBJS  := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOSIM_SRCS))
+XPANO_OBJS    := $(patsubst %.c,$(OBJDIR)/%.o,$(XPANO_SRCS))
+PANO_DRV_OBJ       := $(OBJDIR)/src/xpano/pano_drv.o
+PANO_INPUT_DRV_OBJ := $(OBJDIR)/src/xpano/pano_input_drv.o
+
+TEST_CODEC_OBJ  := $(OBJDIR)/tests/test_codec.o
+TEST_CONFIG_OBJ := $(OBJDIR)/tests/test_config.o
+TEST_VDC_OBJ    := $(OBJDIR)/tests/test_vdc.o
+TEST_USB_OBJ    := $(OBJDIR)/tests/test_usb.o
+PANOD_LIB_OBJS  := $(filter-out $(OBJDIR)/src/panod/main.o,$(PANOD_OBJS))
+
+LIBTNP         := $(BUILD)/libtnp.a
+PANOD          := $(BUILD)/panod
+PANOTEST       := $(BUILD)/panotest
+PANOSIM        := $(BUILD)/panosim
+XPANO          := $(BUILD)/Xpano
+PANO_DRV       := $(BUILD)/xorg/drivers/pano_drv.so
+PANO_INPUT_DRV := $(BUILD)/xorg/input/panoinput_drv.so
+TEST_CODEC     := $(BUILD)/test_codec
+TEST_CONFIG    := $(BUILD)/test_config
+TEST_VDC       := $(BUILD)/test_vdc
+TEST_USB       := $(BUILD)/test_usb
+
+.PHONY: all test install clean
+
+all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANO_DRV) $(PANO_INPUT_DRV)
+
+$(LIBTNP): $(LIBTNP_OBJS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $^
+
+$(OBJDIR)/src/libtnp/%.o: src/libtnp/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -MMD -MP -c -o $@ $<
+
+$(PANO_DRV_OBJ): src/xpano/pano_drv.c
+	@mkdir -p $(dir $@)
+	$(CC) $(XORG_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANO_DRV): $(PANO_DRV_OBJ) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) -shared -fPIC -pthread -o $@ $(PANO_DRV_OBJ) $(LIBTNP)
+
+$(PANO_INPUT_DRV_OBJ): src/xpano/pano_input_drv.c
+	@mkdir -p $(dir $@)
+	$(CC) $(XORG_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANO_INPUT_DRV): $(PANO_INPUT_DRV_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) -shared -fPIC -o $@ $(PANO_INPUT_DRV_OBJ)
+
+$(XPANO): $(XPANO_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(XPANO_OBJS) $(LDLIBS)
+
+$(PANOD): $(PANOD_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOD_OBJS) $(LIBTNP) $(LDLIBS)
+
+$(PANOTEST): $(PANOTEST_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOTEST_OBJS) $(LIBTNP) $(LDLIBS)
+
+$(PANOSIM): $(PANOSIM_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOSIM_OBJS) $(LIBTNP) $(LDLIBS)
+
+$(TEST_CODEC): $(TEST_CODEC_OBJ) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_CODEC_OBJ) $(LIBTNP) $(LDLIBS)
+
+$(TEST_CONFIG): $(TEST_CONFIG_OBJ) $(PANOD_LIB_OBJS) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_CONFIG_OBJ) $(PANOD_LIB_OBJS) $(LIBTNP) $(LDLIBS)
+
+$(TEST_VDC): $(TEST_VDC_OBJ) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_VDC_OBJ) $(LIBTNP) $(LDLIBS)
+
+$(TEST_USB): $(TEST_USB_OBJ) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_USB_OBJ) $(LIBTNP) $(LDLIBS)
+
+$(OBJDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(shell find $(OBJDIR) -name '*.d' 2>/dev/null)
+
+test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB)
+	./$(TEST_CODEC)
+	./$(TEST_CONFIG)
+	./$(TEST_VDC)
+	./$(TEST_USB)
+	./tests/run_integration.sh
+
+install: all
+	install -d $(DESTDIR)$(SBINDIR) $(DESTDIR)$(BINDIR) $(DESTDIR)$(SYSCONFDIR) $(DESTDIR)$(XORG_MODDIR)/drivers $(DESTDIR)$(XORG_MODDIR)/input
+	install -m 0755 $(PANOD) $(DESTDIR)$(SBINDIR)/panod
+	install -m 0755 $(PANOTEST) $(DESTDIR)$(BINDIR)/panotest
+	install -m 0755 $(PANOSIM) $(DESTDIR)$(BINDIR)/panosim
+	install -m 0755 $(XPANO) $(DESTDIR)$(BINDIR)/Xpano
+	install -m 0755 $(PANO_DRV) $(DESTDIR)$(XORG_MODDIR)/drivers/pano_drv.so
+	install -m 0755 $(PANO_INPUT_DRV) $(DESTDIR)$(XORG_MODDIR)/input/panoinput_drv.so
+	install -m 0644 etc/discovery.conf.example $(DESTDIR)$(SYSCONFDIR)/discovery.conf.example
+	install -m 0644 etc/devices.conf.example $(DESTDIR)$(SYSCONFDIR)/devices.conf.example
+
+clean:
+	rm -rf $(BUILD)

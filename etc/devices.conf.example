@@ -1,0 +1,52 @@
+# Pano Logic device dispatch table
+# Default location: /etc/panologic/devices.conf
+#
+# Lookup rules:
+#   1. Exact MAC section ([aa:bb:cc:dd:ee:ff], case-insensitive, ':' or '-' accepted)
+#   2. Otherwise [default] section if present
+#   3. NO inheritance: a matched MAC section is completely self-contained.
+#
+# Available command placeholders (direct execv, no shell):
+#   %i  IPv4 address            %B  Board name (e.g. "Pano G2 Rev B")
+#   %m  MAC (aa:bb:cc:dd:ee:ff) %r  FPGA revision (e.g. 3.14)
+#   %M  MAC (AABBCCDDEEFF)      %s  Serial number (or "unknown")
+#   %b  Board ID (0x08010000)   %%  Literal '%'
+#
+# Child environment also includes:
+#   PANO_IP, PANO_MAC, PANO_BOARD_ID, PANO_BOARD_NAME,
+#   PANO_FPGA_REV, PANO_SERIAL, PANO_TNP_PORT
+
+[default]
+enabled = false
+autoconnect = false
+#command = /usr/local/bin/panotest --ip %i --mac %m --mode vdc-bars --hold 0
+
+# Example Phase 2 relay entries:
+#
+# Standalone Xorg relay (Xpano + pano_drv.so) for stock Pano G1:
+# [00:1c:02:64:01:39]
+# enabled = true
+# autoconnect = true
+# command = /usr/local/bin/Xpano --ip %i --mac %m --exec /usr/bin/xterm
+#
+# XDMCP classic X terminal mode:
+# [00:1c:02:64:01:40]
+# enabled = true
+# autoconnect = true
+# command = /usr/local/bin/Xpano --ip %i --mac %m --xdmcp-query 10.0.0.3
+#
+# Passive X display mode (wait for X11 clients):
+# [00:1c:02:64:01:41]
+# enabled = true
+# autoconnect = true
+# command = /usr/local/bin/Xpano --ip %i --mac %m --display :10
+#
+# Future VNC / RDP relays (once panovnc/panordp are built):
+# [00:1c:02:11:22:33]
+# enabled = true
+# autoconnect = true
+# command = /usr/local/bin/panovnc --ip %i --mac %m --host 10.0.0.10 --port 5900
+#
+# Explicitly ignore a specific unit even when [default] is enabled:
+# [00:1c:02:aa:bb:cc]
+# enabled = false
