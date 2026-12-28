@@ -29,6 +29,7 @@
 #define RFB_ENC_EXT_DESKTOP_SZ  (-308)
 #define RFB_ENC_LAST_RECT       (-224)
 #define RFB_ENC_QEMU_EXT_KEY    (-258)
+#define RFB_ENC_QEMU_AUDIO      (-259)
 #define RFB_ENC_CONTINUOUS_UPD  (-313)
 #define RFB_ENC_FENCE           (-312)
 
@@ -36,7 +37,9 @@
 #define RFB_SEC_INVALID         0
 #define RFB_SEC_NONE            1
 #define RFB_SEC_VNCAUTH         2
+#define RFB_SEC_TIGHT           16
 #define RFB_SEC_VENCRYPT        19
+#define RFB_SEC_ARD             30
 
 /* VeNCrypt sub-types */
 #define VENCRYPT_SUB_PLAIN      256u
@@ -53,6 +56,7 @@
 #define RFB_S2C_BELL            2u
 #define RFB_S2C_CUT_TEXT        3u
 #define RFB_S2C_FENCE           248u
+#define RFB_S2C_QEMU            255u
 
 /* RFB client->server message types */
 #define RFB_C2S_SET_PIXFMT      0u
@@ -90,6 +94,10 @@ typedef void (*rfb_cursor_cb_t)(rfb_client_t *c, const uint32_t *argb,
 typedef void (*rfb_resize_cb_t)(rfb_client_t *c, uint16_t w, uint16_t h,
                                 bool extended, void *ctx);
 typedef void (*rfb_frame_done_cb_t)(rfb_client_t *c, void *ctx);
+typedef void (*rfb_qemu_audio_ready_cb_t)(rfb_client_t *c, void *ctx);
+typedef void (*rfb_qemu_audio_ctl_cb_t)(rfb_client_t *c, bool active, void *ctx);
+typedef void (*rfb_qemu_audio_data_cb_t)(rfb_client_t *c, const uint8_t *pcm,
+                                         size_t len, void *ctx);
 
 /* Custom reader hook for unit tests without a TCP socket */
 typedef int (*rfb_read_fn_t)(void *io_ctx, uint8_t *buf, size_t len);
@@ -104,6 +112,7 @@ typedef struct {
     bool        tls_insecure;
     bool        shared;
     bool        verbose;
+    bool        enable_qemu_audio;
     int         timeout_ms;
     const char *encodings_csv; /* optional override, e.g. "raw,hextile" */
 } rfb_connect_opts_t;
@@ -127,6 +136,8 @@ struct rfb_client {
 
     bool            ext_desktop_size;
     bool            qemu_ext_key;
+    bool            enable_qemu_audio;
+    bool            qemu_audio_supported;
     bool            have_screen;
     rfb_screen_t    primary_screen;
     uint32_t        last_resize_status;
@@ -161,9 +172,12 @@ struct rfb_client {
     rfb_dirty_cb_t      on_dirty;
     rfb_copyrect_cb_t   on_copyrect;
     rfb_cursor_cb_t     on_cursor;
-    rfb_resize_cb_t     on_resize;
-    rfb_frame_done_cb_t on_frame_done;
-    void               *cb_ctx;
+    rfb_resize_cb_t           on_resize;
+    rfb_frame_done_cb_t       on_frame_done;
+    rfb_qemu_audio_ready_cb_t on_qemu_audio_ready;
+    rfb_qemu_audio_ctl_cb_t   on_qemu_audio_ctl;
+    rfb_qemu_audio_data_cb_t  on_qemu_audio_data;
+    void                     *cb_ctx;
 
     char            err[256];
 };
@@ -187,9 +201,20 @@ int  rfb_send_fb_update_req(rfb_client_t *c, uint16_t x, uint16_t y,
                             uint16_t w, uint16_t h, bool incremental);
 int  rfb_send_key_event(rfb_client_t *c, uint32_t keysym, bool down);
 int  rfb_send_qemu_key_event(rfb_client_t *c, uint32_t keysym, uint32_t xt_code, bool down);
+int  rfb_send_qemu_audio_set_fmt(rfb_client_t *c, uint8_t sample_fmt,
+                                 uint8_t channels, uint32_t freq);
+int  rfb_send_qemu_audio_enable(rfb_client_t *c, bool enable);
 int  rfb_send_pointer_event(rfb_client_t *c, uint16_t x, uint16_t y, uint8_t btn_mask);
 int  rfb_send_set_desktop_size(rfb_client_t *c, uint16_t w, uint16_t h);
 int  rfb_send_fence(rfb_client_t *c, uint32_t flags, const uint8_t *data, uint8_t len);
+
+#ifdef HAVE_OPENSSL
+/* Apple Remote Desktop (RFB security type 30) DH + MD5 + AES-128-ECB helper */
+int  vnc_ard_compute_response(const uint8_t *prime, const uint8_t *server_pub,
+                              uint16_t generator, uint16_t key_len,
+                              const char *user, const char *password,
+                              uint8_t cipher_out[128], uint8_t *client_pub_out);
+#endif
 
 /* Server -> Client message pump & rectangle decoders (rfb_decode.c) */
 int  rfb_fb_alloc(rfb_client_t *c, uint16_t w, uint16_t h);

@@ -805,6 +805,15 @@ int rfb_decode_rect(rfb_client_t *c, uint16_t x, uint16_t y, uint16_t w, uint16_
             fprintf(stderr, "panovnc: server supports QEMU Extended Key Event\n");
         }
         return 0;
+    case RFB_ENC_QEMU_AUDIO:
+        c->qemu_audio_supported = true;
+        if (c->verbose) {
+            fprintf(stderr, "panovnc: server supports QEMU Audio\n");
+        }
+        if (c->on_qemu_audio_ready) {
+            c->on_qemu_audio_ready(c, c->cb_ctx);
+        }
+        return 0;
     case RFB_ENC_LAST_RECT:
         if (last_rect_out) *last_rect_out = true;
         return 0;
@@ -880,6 +889,43 @@ int rfb_process_server_msg(rfb_client_t *c) {
             return rfb_send_fence(c, flags & ~RFB_FENCE_REQUEST, fdata, flen);
         }
         return 0;
+    }
+    case RFB_S2C_QEMU: {
+        uint8_t hdr[3];
+        if (rfb_read_exact(c, hdr, 3) < 0) return -1;
+        uint8_t submsg = hdr[0];
+        uint16_t op = rfb_get_be16(hdr + 1);
+        if (submsg == 1u) { /* QEMU Audio */
+            if (op == 0u) { /* End */
+                if (c->on_qemu_audio_ctl) c->on_qemu_audio_ctl(c, false, c->cb_ctx);
+                return 0;
+            } else if (op == 1u) { /* Begin */
+                if (c->on_qemu_audio_ctl) c->on_qemu_audio_ctl(c, true, c->cb_ctx);
+                return 0;
+            } else if (op == 2u) { /* Data */
+                uint8_t lb[4];
+                if (rfb_read_exact(c, lb, 4) < 0) return -1;
+                uint32_t dlen = rfb_get_be32(lb);
+                if (dlen > 2u * 1024u * 1024u) {
+                    return rfb_skip_bytes(c, dlen);
+                }
+                if (dlen == 0u) return 0;
+                uint8_t *dbuf = malloc(dlen);
+                if (!dbuf) return -1;
+                if (rfb_read_exact(c, dbuf, dlen) < 0) {
+                    free(dbuf);
+                    return -1;
+                }
+                if (c->on_qemu_audio_data) {
+                    c->on_qemu_audio_data(c, dbuf, dlen, c->cb_ctx);
+                }
+                free(dbuf);
+                return 0;
+            }
+        }
+        snprintf(c->err, sizeof(c->err), "unknown QEMU server submsg=%u op=%u",
+                 (unsigned)submsg, (unsigned)op);
+        return -1;
     }
     default:
         snprintf(c->err, sizeof(c->err), "unknown RFB server message %u", (unsigned)msg_type);

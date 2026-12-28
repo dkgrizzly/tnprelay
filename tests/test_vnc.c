@@ -9,6 +9,11 @@
 #include <zlib.h>
 #endif
 
+#ifdef HAVE_OPENSSL
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#endif
+
 #include "../src/panovnc/des.h"
 #include "../src/panovnc/keymap.h"
 #include "../src/panovnc/rfb.h"
@@ -38,6 +43,11 @@ typedef struct {
     bool     got_resize;
     uint16_t rz_w, rz_h;
     bool     rz_ext;
+    bool     got_audio_ready;
+    int      audio_ctl_events;
+    bool     audio_active;
+    size_t   audio_bytes;
+    uint8_t  audio_sample[16];
 } cb_state_t;
 
 static void test_copy_cb(rfb_client_t *c, uint16_t sx, uint16_t sy,
@@ -64,6 +74,27 @@ static void test_resize_cb(rfb_client_t *c, uint16_t w, uint16_t h, bool ext, vo
     cb_state_t *st = (cb_state_t *)ctx;
     st->got_resize = true;
     st->rz_w = w; st->rz_h = h; st->rz_ext = ext;
+}
+
+static void test_qa_ready(rfb_client_t *c, void *ctx) {
+    (void)c;
+    ((cb_state_t *)ctx)->got_audio_ready = true;
+}
+
+static void test_qa_ctl(rfb_client_t *c, bool active, void *ctx) {
+    (void)c;
+    cb_state_t *st = (cb_state_t *)ctx;
+    st->audio_ctl_events++;
+    st->audio_active = active;
+}
+
+static void test_qa_data(rfb_client_t *c, const uint8_t *pcm, size_t len, void *ctx) {
+    (void)c;
+    cb_state_t *st = (cb_state_t *)ctx;
+    st->audio_bytes += len;
+    if (len <= sizeof(st->audio_sample)) {
+        memcpy(st->audio_sample, pcm, len);
+    }
 }
 
 static void test_des_and_pw(void) {
@@ -262,11 +293,92 @@ static void test_decoders(void) {
     rfb_close(&c);
 }
 
+static void test_qemu_audio(void) {
+    rfb_client_t c;
+    cb_state_t st;
+    memset(&st, 0, sizeof(st));
+    rfb_init(&c);
+    c.on_qemu_audio_ready = test_qa_ready;
+    c.on_qemu_audio_ctl = test_qa_ctl;
+    c.on_qemu_audio_data = test_qa_data;
+    c.cb_ctx = &st;
+
+    assert(rfb_decode_rect(&c, 0, 0, 0, 0, RFB_ENC_QEMU_AUDIO, NULL) == 0);
+    assert(c.qemu_audio_supported && st.got_audio_ready);
+
+    uint8_t qa_stream[] = {
+        255, 1, 0, 1, /* Begin */
+        255, 1, 0, 2, 0, 0, 0, 4, 0x11, 0x22, 0x33, 0x44, /* Data 4B */
+        255, 1, 0, 0  /* End */
+    };
+    mem_io_t io = { qa_stream, sizeof(qa_stream), 0 };
+    c.read_fn = mem_read;
+    c.io_ctx = &io;
+    assert(rfb_process_server_msg(&c) == 0 && st.audio_active && st.audio_ctl_events == 1);
+    assert(rfb_process_server_msg(&c) == 0 && st.audio_bytes == 4u &&
+           st.audio_sample[0] == 0x11 && st.audio_sample[3] == 0x44);
+    assert(rfb_process_server_msg(&c) == 0 && !st.audio_active && st.audio_ctl_events == 2);
+    rfb_close(&c);
+}
+
+#ifdef HAVE_OPENSSL
+static void test_ard_roundtrip(void) {
+    /* RFC 3526 / standard 1024-bit safe prime prefix is fine; use a generated 1024-bit prime */
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *p = BN_new();
+    BIGNUM *g = BN_new();
+    BIGNUM *a = BN_new();
+    BIGNUM *A = BN_new();
+    BIGNUM *B = BN_new();
+    BIGNUM *S = BN_new();
+    assert(ctx && p && g && a && A && B && S);
+    assert(BN_generate_prime_ex2(p, 1024, 0, NULL, NULL, NULL, ctx) == 1);
+    assert(BN_set_word(g, 5) == 1);
+    assert(BN_rand_range(a, p) == 1);
+    assert(BN_mod_exp(A, g, a, p, ctx) == 1);
+
+    uint8_t prime_b[128], srv_pub[128], cli_pub[128], cipher[128], shared[128];
+    assert(BN_bn2binpad(p, prime_b, 128) == 128);
+    assert(BN_bn2binpad(A, srv_pub, 128) == 128);
+
+    assert(vnc_ard_compute_response(prime_b, srv_pub, 5, 128,
+                                    "alice", "s3cr3t", cipher, cli_pub) == 0);
+
+    assert(BN_bin2bn(cli_pub, 128, B) != NULL);
+    assert(BN_mod_exp(S, B, a, p, ctx) == 1);
+    assert(BN_bn2binpad(S, shared, 128) == 128);
+
+    uint8_t md5_key[16];
+    unsigned int md_len = 0;
+    assert(EVP_Digest(shared, 128, md5_key, &md_len, EVP_md5(), NULL) == 1 && md_len == 16);
+
+    uint8_t plain[128];
+    int outl1 = 0, outl2 = 0;
+    EVP_CIPHER_CTX *dctx = EVP_CIPHER_CTX_new();
+    assert(dctx);
+    assert(EVP_DecryptInit_ex(dctx, EVP_aes_128_ecb(), NULL, md5_key, NULL) == 1);
+    assert(EVP_CIPHER_CTX_set_padding(dctx, 0) == 1);
+    assert(EVP_DecryptUpdate(dctx, plain, &outl1, cipher, 128) == 1);
+    assert(EVP_DecryptFinal_ex(dctx, plain + outl1, &outl2) == 1);
+    assert(outl1 + outl2 == 128);
+    assert(strcmp((char *)plain, "alice") == 0);
+    assert(strcmp((char *)(plain + 64), "s3cr3t") == 0);
+
+    EVP_CIPHER_CTX_free(dctx);
+    BN_free(S); BN_free(B); BN_free(A); BN_free(a); BN_free(g); BN_free(p);
+    BN_CTX_free(ctx);
+}
+#endif
+
 int main(void) {
     test_des_and_pw();
     test_keymap();
     test_host_parse();
     test_decoders();
+    test_qemu_audio();
+#ifdef HAVE_OPENSSL
+    test_ard_roundtrip();
+#endif
     puts("test_vnc: PASS");
     return 0;
 }

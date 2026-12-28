@@ -2,12 +2,16 @@
 #include "keymap.h"
 #include "rfb.h"
 
+#include "tnp/audio.h"
+#include "tnp/audio_ipc.h"
 #include "tnp/protocol.h"
 #include "tnp/session.h"
 #include "tnp/usb.h"
 #include "tnp/video.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -15,8 +19,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+typedef enum {
+    AUDIO_MODE_AUTO     = 0,
+    AUDIO_MODE_QEMU     = 1,
+    AUDIO_MODE_PIPEWIRE = 2,
+    AUDIO_MODE_NONE     = 3,
+} audio_mode_t;
+
+#define AUDIO_TX_RING_CAP 16384u
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -44,6 +64,10 @@ typedef struct {
     bool        no_hw_cursor;
     bool        no_hardware;
     bool        verbose;
+    audio_mode_t audio_mode;
+    uint32_t    audio_rate;
+    const char *audio_socket;
+    const char *audio_bin;
     int         reconnect_sec;
     int         duration_sec;
     uint64_t    max_frames;
@@ -55,6 +79,18 @@ typedef struct {
     bool               tnp_open;
     tnp_usb_t          usb;
     bool               usb_active;
+    tnp_audio_t        audio;
+    bool               audio_active;
+    bool               audio_use_qemu;
+    bool               audio_pw_started;
+    char               audio_sock_path[128];
+    int                audio_listen_fd;
+    int                audio_client_fd;
+    pid_t              audio_pid;
+    int8_t             audio_tx_ring[AUDIO_TX_RING_CAP];
+    size_t             audio_tx_head;
+    size_t             audio_tx_tail;
+    size_t             audio_tx_count;
     bool               hw_cursor_active;
     bool               irq_exit;
 
@@ -105,6 +141,11 @@ static void usage(const char *prog) {
         "  --no-usb               Disable G1 ISP1760 USB HID input\n"
         "  --no-hw-cursor         Disable G1 EP5 hardware cursor\n"
         "  --no-hardware          Connect to VNC without Pano hardware (smoke test)\n"
+        "  --audio <mode>         Audio mode: auto | qemu | pipewire | none (default: auto)\n"
+        "  --no-audio             Disable audio (alias for --audio none)\n"
+        "  --audio-rate <hz>      Audio sample rate: 48000|44100|22050|8000 (default: 48000)\n"
+        "  --audio-socket <path>  AF_UNIX SOCK_SEQPACKET path for pano-audio\n"
+        "  --audio-bin <path>     Path to pano-audio binary\n"
         "  --reconnect <sec>      Reconnect on VNC disconnect after N seconds (default: 0=exit)\n"
         "  --duration <sec>       Exit cleanly after N seconds (testing)\n"
         "  --max-frames <n>       Exit cleanly after N decoded frames (testing)\n"
@@ -350,6 +391,325 @@ static void on_rfb_frame_done(rfb_client_t *c, void *ctx) {
     flush_dirty(app);
 }
 
+static void audio_tx_push(app_t *app, const int8_t *samples, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (app->audio_tx_count >= AUDIO_TX_RING_CAP) {
+            app->audio_tx_tail = (app->audio_tx_tail + 1u) % AUDIO_TX_RING_CAP;
+            app->audio_tx_count--;
+        }
+        app->audio_tx_ring[app->audio_tx_head] = samples[i];
+        app->audio_tx_head = (app->audio_tx_head + 1u) % AUDIO_TX_RING_CAP;
+        app->audio_tx_count++;
+    }
+}
+
+static size_t audio_tx_pop(app_t *app, int8_t *out, size_t max_n) {
+    size_t n = (app->audio_tx_count < max_n) ? app->audio_tx_count : max_n;
+    for (size_t i = 0u; i < n; i++) {
+        out[i] = app->audio_tx_ring[app->audio_tx_tail];
+        app->audio_tx_tail = (app->audio_tx_tail + 1u) % AUDIO_TX_RING_CAP;
+        app->audio_tx_count--;
+    }
+    return n;
+}
+
+static bool detect_audio_bin(const char *argv0, char *out, size_t out_cap) {
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            if (strlen(exe) + 12 < PATH_MAX) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%s/pano-audio", exe);
+                if (access(cand, X_OK) == 0) {
+                    snprintf(out, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+    if (argv0) {
+        const char *slash = strrchr(argv0, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - argv0);
+            if (dlen > 0 && dlen + 20 < PATH_MAX) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%.*s/pano-audio", (int)dlen, argv0);
+                if (access(cand, X_OK) == 0) {
+                    snprintf(out, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+    if (access("/usr/local/bin/pano-audio", X_OK) == 0) {
+        snprintf(out, out_cap, "/usr/local/bin/pano-audio");
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static void stop_pipewire_bridge(app_t *app) {
+    if (app->audio_client_fd >= 0) {
+        close(app->audio_client_fd);
+        app->audio_client_fd = -1;
+    }
+    if (app->audio_listen_fd >= 0) {
+        close(app->audio_listen_fd);
+        app->audio_listen_fd = -1;
+    }
+    if (app->audio_pid > 0) {
+        kill(app->audio_pid, SIGTERM);
+        int status = 0;
+        (void)waitpid(app->audio_pid, &status, 0);
+        app->audio_pid = -1;
+    }
+    if (app->audio_pw_started && app->audio_sock_path[0]) {
+        unlink(app->audio_sock_path);
+    }
+    app->audio_pw_started = false;
+}
+
+static void start_pipewire_bridge(app_t *app, const char *argv0) {
+    if (app->audio_pw_started || !app->audio_active || !app->audio_sock_path[0]) {
+        return;
+    }
+    char bin_path[PATH_MAX];
+    if (app->opts.audio_bin && *app->opts.audio_bin) {
+        snprintf(bin_path, sizeof(bin_path), "%s", app->opts.audio_bin);
+    } else if (!detect_audio_bin(argv0, bin_path, sizeof(bin_path))) {
+        fprintf(stderr, "panovnc: pano-audio binary not found; disabling PipeWire bridge\n");
+        return;
+    }
+
+    int lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (lfd < 0) {
+        return;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(app->audio_sock_path) >= sizeof(addr.sun_path)) {
+        close(lfd);
+        return;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", app->audio_sock_path);
+    unlink(app->audio_sock_path);
+    if (bind(lfd, (const struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(lfd, 2) < 0) {
+        fprintf(stderr, "panovnc: audio IPC bind %s failed: %s\n",
+                app->audio_sock_path, strerror(errno));
+        close(lfd);
+        return;
+    }
+    int fl = fcntl(lfd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+    }
+    app->audio_listen_fd = lfd;
+    app->audio_pw_started = true;
+
+    char rate_s[16], name_s[96];
+    snprintf(rate_s, sizeof(rate_s), "%u", (unsigned)app->opts.audio_rate);
+    snprintf(name_s, sizeof(name_s), "pano-%s", app->opts.pano_ip ? app->opts.pano_ip : "g1");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *args[] = { bin_path, "--socket", app->audio_sock_path,
+                         "--rate", rate_s, "--name", name_s, NULL };
+        execv(bin_path, args);
+        _exit(127);
+    } else if (pid > 0) {
+        app->audio_pid = pid;
+        if (app->opts.verbose) {
+            fprintf(stderr, "panovnc: started pano-audio (pid=%d, socket=%s, %u Hz)\n",
+                    (int)pid, app->audio_sock_path, (unsigned)app->opts.audio_rate);
+        }
+    } else {
+        stop_pipewire_bridge(app);
+    }
+}
+
+static void handle_audio_accept(app_t *app) {
+    int cfd = accept(app->audio_listen_fd, NULL, NULL);
+    if (cfd < 0) {
+        return;
+    }
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+    }
+    if (app->audio_client_fd >= 0) {
+        close(app->audio_client_fd);
+    }
+    app->audio_client_fd = cfd;
+
+    pano_audio_hello_t hello = {
+        .sample_rate = app->opts.audio_rate,
+        .tx_channels = 2u,
+        .rx_channels = 1u,
+        .reserved = 0u,
+    };
+    uint8_t msg[sizeof(pano_audio_msg_hdr_t) + sizeof(hello)];
+    size_t mlen = pano_audio_pack_msg(msg, sizeof(msg), PANO_AUD_MSG_HELLO,
+                                      0u, 0u, 0u, &hello, (uint32_t)sizeof(hello));
+    if (mlen > 0u) {
+        (void)send(cfd, msg, mlen, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+}
+
+static void handle_audio_ipc_rx(app_t *app) {
+    uint8_t buf[sizeof(pano_audio_msg_hdr_t) + PANO_AUDIO_IPC_MAX_PAYLOAD];
+    for (;;) {
+        ssize_t n = recv(app->audio_client_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+            }
+            close(app->audio_client_fd);
+            app->audio_client_fd = -1;
+            break;
+        }
+        if (n == 0) {
+            close(app->audio_client_fd);
+            app->audio_client_fd = -1;
+            break;
+        }
+        if ((size_t)n < sizeof(pano_audio_msg_hdr_t)) {
+            continue;
+        }
+        pano_audio_msg_hdr_t hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (!pano_audio_hdr_valid(&hdr, (size_t)n)) {
+            continue;
+        }
+        const uint8_t *pay = buf + sizeof(hdr);
+        if (hdr.type == PANO_AUD_MSG_PLAYBACK) {
+            unsigned ch = hdr.arg0 ? (unsigned)hdr.arg0 : 2u;
+            size_t fbytes = ch * sizeof(int16_t);
+            if (fbytes == 0u || hdr.payload_len < fbytes) continue;
+            size_t nframes = hdr.payload_len / fbytes;
+            if (nframes > 2048u) nframes = 2048u;
+            int16_t pcm[4096];
+            int8_t s8[2048];
+            memcpy(pcm, pay, nframes * fbytes);
+            size_t ns = tnp_audio_s16_to_s8(pcm, nframes, ch, s8, &app->audio.tx_err_state);
+            audio_tx_push(app, s8, ns);
+        } else if (hdr.type == PANO_AUD_MSG_STREAM_CTL && app->audio_active) {
+            bool tx = (hdr.arg0 != 0u);
+            bool rx = (hdr.arg1 != 0u);
+            if (!tx) {
+                app->audio_tx_head = app->audio_tx_tail = app->audio_tx_count = 0u;
+            }
+            (void)tnp_audio_set_stream(&app->audio, tx, rx, 500);
+        } else if (hdr.type == PANO_AUD_MSG_VOL_CTL && app->audio_active) {
+            uint8_t pct = (hdr.arg1 > 100u) ? 100u : hdr.arg1;
+            bool muted = (hdr.flags != 0u);
+            if (hdr.arg0 == 0u) {
+                (void)tnp_audio_set_playback_vol(&app->audio, pct, muted, 500);
+            } else {
+                (void)tnp_audio_set_capture_vol(&app->audio, pct, muted, 500);
+            }
+        }
+    }
+}
+
+static void audio_tick(app_t *app) {
+    if (!app->audio_active || !app->tnp_open) {
+        return;
+    }
+    if (app->audio.tx_enabled) {
+        (void)tnp_audio_poll_status(&app->audio, NULL, NULL, NULL, 200);
+        while (app->audio_tx_count > 0u &&
+               app->audio.fifo_est_bytes < (int32_t)TNP_AUDIO_TX_TARGET_BYTES) {
+            int32_t room = (int32_t)TNP_AUDIO_TX_TARGET_BYTES - app->audio.fifo_est_bytes;
+            if (room > (int32_t)TNP_AUDIO_MAX_TX_PKT) {
+                room = (int32_t)TNP_AUDIO_MAX_TX_PKT;
+            }
+            int8_t pkt[TNP_AUDIO_MAX_TX_PKT];
+            size_t got = audio_tx_pop(app, pkt, (size_t)room);
+            if (got == 0u) break;
+            if (tnp_audio_send_s8(&app->audio, pkt, got, 250) < 0) {
+                break;
+            }
+        }
+    }
+    if (app->audio.rx_enabled) {
+        for (int i = 0; i < 16; i++) {
+            if (tnp_session_poll(&app->tnp, 0) <= 0) {
+                break;
+            }
+        }
+        int16_t rx_buf[2048];
+        size_t rx_n = tnp_audio_pop_rx(&app->audio, rx_buf, 2048u);
+        if (rx_n > 0u && app->audio_client_fd >= 0) {
+            size_t off = 0u;
+            while (off < rx_n) {
+                size_t chunk = rx_n - off;
+                if (chunk > 1024u) chunk = 1024u;
+                uint8_t msg[sizeof(pano_audio_msg_hdr_t) + 2048u];
+                size_t mlen = pano_audio_pack_msg(msg, sizeof(msg), PANO_AUD_MSG_CAPTURE,
+                                                  1u, 0u, 0u, rx_buf + off,
+                                                  (uint32_t)(chunk * sizeof(int16_t)));
+                if (mlen > 0u) {
+                    (void)send(app->audio_client_fd, msg, mlen, MSG_DONTWAIT | MSG_NOSIGNAL);
+                }
+                off += chunk;
+            }
+        }
+    }
+}
+
+static void on_qemu_audio_ready(rfb_client_t *c, void *ctx) {
+    app_t *app = (app_t *)ctx;
+    app->audio_use_qemu = true;
+    if (app->opts.verbose) {
+        fprintf(stderr, "panovnc: enabling QEMU Audio S16_LE 2ch %u Hz\n",
+                (unsigned)app->opts.audio_rate);
+    }
+    (void)rfb_send_qemu_audio_set_fmt(c, 3u, 2u, app->opts.audio_rate);
+    (void)rfb_send_qemu_audio_enable(c, true);
+}
+
+static void on_qemu_audio_ctl(rfb_client_t *c, bool active, void *ctx) {
+    app_t *app = (app_t *)ctx;
+    (void)c;
+    if (app->opts.verbose) {
+        fprintf(stderr, "panovnc: QEMU Audio stream %s\n", active ? "begin" : "end");
+    }
+    if (!active) {
+        app->audio_tx_head = app->audio_tx_tail = app->audio_tx_count = 0u;
+    }
+    if (app->audio_active) {
+        app->audio.tx_err_state = 0;
+        (void)tnp_audio_set_stream(&app->audio, active, false, 500);
+    }
+}
+
+static void on_qemu_audio_data(rfb_client_t *c, const uint8_t *pcm, size_t len, void *ctx) {
+    app_t *app = (app_t *)ctx;
+    (void)c;
+    if (!app->audio_active || !pcm || len < 4u) {
+        return;
+    }
+    size_t nframes = len / 4u;
+    size_t off = 0u;
+    int16_t tmp[1024 * 2];
+    int8_t s8[1024];
+    while (off < nframes) {
+        size_t chunk = nframes - off;
+        if (chunk > 1024u) chunk = 1024u;
+        memcpy(tmp, pcm + off * 4u, chunk * 4u);
+        size_t ns = tnp_audio_s16_to_s8(tmp, chunk, 2u, s8, &app->audio.tx_err_state);
+        audio_tx_push(app, s8, ns);
+        off += chunk;
+    }
+}
+
 static void on_usb_input(const pano_input_ev_t *ev, void *ctx) {
     app_t *app = (app_t *)ctx;
     if (app->opts.view_only || app->rfb.fd < 0) {
@@ -530,10 +890,35 @@ static int init_hardware(app_t *app) {
                     strerror(errno));
         }
     }
+
+    if (app->opts.audio_mode != AUDIO_MODE_NONE) {
+        if (tnp_audio_init_g1(&app->audio, &app->tnp, app->opts.audio_rate, 1500) == 0) {
+            app->audio_active = true;
+            if (app->opts.audio_socket && *app->opts.audio_socket) {
+                snprintf(app->audio_sock_path, sizeof(app->audio_sock_path),
+                         "%s", app->opts.audio_socket);
+            } else {
+                snprintf(app->audio_sock_path, sizeof(app->audio_sock_path),
+                         "/tmp/panovnc-%ld-audio.sock", (long)getpid());
+            }
+            if (app->opts.verbose) {
+                fprintf(stderr, "panovnc: G1 WM8750BL audio ready (%u Hz S8 mono EP3)\n",
+                        (unsigned)app->opts.audio_rate);
+            }
+        } else {
+            fprintf(stderr, "panovnc: G1 audio init failed (%s); continuing without audio\n",
+                    strerror(errno));
+        }
+    }
     return 0;
 }
 
 static void shutdown_hardware(app_t *app) {
+    stop_pipewire_bridge(app);
+    if (app->audio_active) {
+        tnp_audio_shutdown(&app->audio);
+        app->audio_active = false;
+    }
     if (app->usb_active) {
         tnp_usb_shutdown(&app->usb);
         app->usb_active = false;
@@ -548,7 +933,7 @@ static void shutdown_hardware(app_t *app) {
     app->disp_fb = NULL;
 }
 
-static int run_vnc_session(app_t *app, const char *password) {
+static int run_vnc_session(app_t *app, const char *password, const char *argv0) {
     char host[256];
     uint16_t port = app->opts.vnc_port;
     if (rfb_parse_host_spec(app->opts.vnc_host_raw, host, sizeof(host),
@@ -558,24 +943,32 @@ static int run_vnc_session(app_t *app, const char *password) {
     }
 
     rfb_init(&app->rfb);
-    app->rfb.on_dirty      = on_rfb_dirty;
-    app->rfb.on_copyrect   = on_rfb_copyrect;
-    app->rfb.on_cursor     = on_rfb_cursor;
-    app->rfb.on_resize     = on_rfb_resize;
-    app->rfb.on_frame_done = on_rfb_frame_done;
-    app->rfb.cb_ctx        = app;
+    app->rfb.on_dirty            = on_rfb_dirty;
+    app->rfb.on_copyrect         = on_rfb_copyrect;
+    app->rfb.on_cursor           = on_rfb_cursor;
+    app->rfb.on_resize           = on_rfb_resize;
+    app->rfb.on_frame_done       = on_rfb_frame_done;
+    app->rfb.on_qemu_audio_ready = on_qemu_audio_ready;
+    app->rfb.on_qemu_audio_ctl   = on_qemu_audio_ctl;
+    app->rfb.on_qemu_audio_data  = on_qemu_audio_data;
+    app->rfb.cb_ctx              = app;
+
+    bool want_qemu_audio = (app->opts.audio_mode == AUDIO_MODE_QEMU ||
+                            app->opts.audio_mode == AUDIO_MODE_AUTO);
+    app->audio_use_qemu = false;
 
     rfb_connect_opts_t ropts = {
-        .host          = host,
-        .port          = port,
-        .user          = app->opts.user,
-        .password      = password,
-        .ca_file       = app->opts.ca_file,
-        .tls_insecure  = app->opts.tls_insecure,
-        .shared        = !app->opts.exclusive,
-        .verbose       = app->opts.verbose,
-        .timeout_ms    = 10000,
-        .encodings_csv = app->opts.encodings,
+        .host              = host,
+        .port              = port,
+        .user              = app->opts.user,
+        .password          = password,
+        .ca_file           = app->opts.ca_file,
+        .tls_insecure      = app->opts.tls_insecure,
+        .shared            = !app->opts.exclusive,
+        .verbose           = app->opts.verbose,
+        .enable_qemu_audio = want_qemu_audio,
+        .timeout_ms        = 10000,
+        .encodings_csv     = app->opts.encodings,
     };
 
     if (rfb_connect(&app->rfb, &ropts) < 0) {
@@ -599,8 +992,13 @@ static int run_vnc_session(app_t *app, const char *password) {
 
     uint64_t start_ms = tnp_monotonic_ms();
     uint64_t last_usb_ms = 0;
+    uint64_t last_audio_ms = 0;
     int rc = 0;
     bool did_initial_negotiate = false;
+
+    if (app->audio_active && app->opts.audio_mode == AUDIO_MODE_PIPEWIRE) {
+        start_pipewire_bridge(app, argv0);
+    }
 
     while (!g_stop && !app->irq_exit) {
         uint64_t now = tnp_monotonic_ms();
@@ -626,6 +1024,10 @@ static int run_vnc_session(app_t *app, const char *password) {
             if (!did_initial_negotiate && app->rfb.frames_rx >= 1u) {
                 did_initial_negotiate = true;
                 negotiate_resolution(app, false);
+                if (app->audio_active && app->opts.audio_mode == AUDIO_MODE_AUTO &&
+                    !app->audio_use_qemu) {
+                    start_pipewire_bridge(app, argv0);
+                }
             }
             if (!app->rfb.update_in_flight) {
                 if (rfb_send_fb_update_req(&app->rfb, 0, 0,
@@ -636,9 +1038,9 @@ static int run_vnc_session(app_t *app, const char *password) {
             }
         }
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[4];
         nfds_t nfds = 0;
-        int rfb_idx = -1, tnp_idx = -1;
+        int rfb_idx = -1, tnp_idx = -1, alisten_idx = -1, acli_idx = -1;
         if (app->rfb.fd >= 0) {
             rfb_idx = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = app->rfb.fd, .events = POLLIN, .revents = 0 };
@@ -647,8 +1049,16 @@ static int run_vnc_session(app_t *app, const char *password) {
             tnp_idx = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = tnp_session_fd(&app->tnp), .events = POLLIN, .revents = 0 };
         }
+        if (app->audio_listen_fd >= 0) {
+            alisten_idx = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = app->audio_listen_fd, .events = POLLIN, .revents = 0 };
+        }
+        if (app->audio_client_fd >= 0) {
+            acli_idx = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = app->audio_client_fd, .events = POLLIN, .revents = 0 };
+        }
 
-        int wait_ms = app->usb_active ? 4 : 50;
+        int wait_ms = app->usb_active ? 4 : (app->audio_active ? 10 : 50);
         int pr = poll(pfds, nfds, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -665,6 +1075,10 @@ static int run_vnc_session(app_t *app, const char *password) {
             if (!did_initial_negotiate && app->rfb.frames_rx >= 1u) {
                 did_initial_negotiate = true;
                 negotiate_resolution(app, false);
+                if (app->audio_active && app->opts.audio_mode == AUDIO_MODE_AUTO &&
+                    !app->audio_use_qemu) {
+                    start_pipewire_bridge(app, argv0);
+                }
             }
             if (!app->rfb.update_in_flight) {
                 if (rfb_send_fb_update_req(&app->rfb, 0, 0,
@@ -673,6 +1087,13 @@ static int run_vnc_session(app_t *app, const char *password) {
                     break;
                 }
             }
+        }
+
+        if (alisten_idx >= 0 && (pfds[alisten_idx].revents & POLLIN)) {
+            handle_audio_accept(app);
+        }
+        if (acli_idx >= 0 && (pfds[acli_idx].revents & (POLLIN | POLLERR | POLLHUP))) {
+            handle_audio_ipc_rx(app);
         }
 
         if (tnp_idx >= 0 && (pfds[tnp_idx].revents & POLLIN)) {
@@ -689,17 +1110,29 @@ static int run_vnc_session(app_t *app, const char *password) {
             last_usb_ms = now;
             (void)tnp_usb_poll_hid(&app->usb, on_usb_input, app, 200);
         }
+        if (app->audio_active && (now - last_audio_ms) >= 10u) {
+            last_audio_ms = now;
+            audio_tick(app);
+        }
     }
 
 done:
+    if (app->audio_active) {
+        (void)tnp_audio_set_stream(&app->audio, false, false, 500);
+        app->audio_tx_head = app->audio_tx_tail = app->audio_tx_count = 0u;
+    }
     if (app->opts.verbose) {
         fprintf(stderr,
-                "panovnc: session ended frames=%lu rects=%lu vdc_flushes=%lu copyrects=%lu vdc_err=%lu\n",
+                "panovnc: session ended frames=%lu rects=%lu vdc_flushes=%lu copyrects=%lu vdc_err=%lu aud_tx=%lu aud_rx=%lu aud_und=%lu aud_ovf=%lu\n",
                 (unsigned long)app->rfb.frames_rx,
                 (unsigned long)app->rfb.rects_rx,
                 (unsigned long)app->vdc_flushes,
                 (unsigned long)app->vdc_copyrects,
-                (unsigned long)app->vdc_errors);
+                (unsigned long)app->vdc_errors,
+                (unsigned long)app->audio.tx_packets,
+                (unsigned long)app->audio.rx_packets,
+                (unsigned long)app->audio.tx_underruns,
+                (unsigned long)app->audio.tx_overflows);
     }
     rfb_close(&app->rfb);
     return rc;
@@ -708,6 +1141,11 @@ done:
 int main(int argc, char **argv) {
     app_t app;
     memset(&app, 0, sizeof(app));
+    app.audio_listen_fd = -1;
+    app.audio_client_fd = -1;
+    app.audio_pid = -1;
+    app.opts.audio_mode = AUDIO_MODE_AUTO;
+    app.opts.audio_rate = TNP_AUDIO_DEFAULT_RATE;
     app.opts.pano_ip = getenv("PANO_IP");
     const char *env_tp = getenv("PANO_TNP_PORT");
     app.opts.tnp_port = (env_tp && *env_tp) ? (uint16_t)atoi(env_tp) : TNP_STREAM_PORT;
@@ -751,6 +1189,25 @@ int main(int argc, char **argv) {
             app.opts.no_hw_cursor = true;
         } else if (strcmp(argv[i], "--no-hardware") == 0) {
             app.opts.no_hardware = true;
+        } else if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (strcmp(m, "auto") == 0)          app.opts.audio_mode = AUDIO_MODE_AUTO;
+            else if (strcmp(m, "qemu") == 0)     app.opts.audio_mode = AUDIO_MODE_QEMU;
+            else if (strcmp(m, "pipewire") == 0) app.opts.audio_mode = AUDIO_MODE_PIPEWIRE;
+            else if (strcmp(m, "none") == 0)     app.opts.audio_mode = AUDIO_MODE_NONE;
+            else {
+                fprintf(stderr, "panovnc: invalid --audio mode '%s'\n", m);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--no-audio") == 0) {
+            app.opts.audio_mode = AUDIO_MODE_NONE;
+        } else if (strcmp(argv[i], "--audio-rate") == 0 && i + 1 < argc) {
+            int r = atoi(argv[++i]);
+            if (r > 0) app.opts.audio_rate = (uint32_t)r;
+        } else if (strcmp(argv[i], "--audio-socket") == 0 && i + 1 < argc) {
+            app.opts.audio_socket = argv[++i];
+        } else if (strcmp(argv[i], "--audio-bin") == 0 && i + 1 < argc) {
+            app.opts.audio_bin = argv[++i];
         } else if (strcmp(argv[i], "--reconnect") == 0 && i + 1 < argc) {
             app.opts.reconnect_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
@@ -800,7 +1257,7 @@ int main(int argc, char **argv) {
 
     int exit_code = 0;
     for (;;) {
-        int rc = run_vnc_session(&app, password);
+        int rc = run_vnc_session(&app, password, argv[0]);
         if (rc < 0 && app.opts.reconnect_sec <= 0) {
             exit_code = 1;
             break;

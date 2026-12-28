@@ -14,7 +14,10 @@
 #include <unistd.h>
 
 #ifdef HAVE_OPENSSL
+#include <openssl/bn.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/x509v3.h>
 #endif
 
@@ -408,6 +411,209 @@ static int do_tls_handshake(rfb_client_t *c, const rfb_connect_opts_t *opts, boo
 }
 #endif
 
+#ifdef HAVE_OPENSSL
+int vnc_ard_compute_response(const uint8_t *prime, const uint8_t *server_pub,
+                             uint16_t generator, uint16_t key_len,
+                             const char *user, const char *password,
+                             uint8_t cipher_out[128], uint8_t *client_pub_out) {
+    if (!prime || !server_pub || !cipher_out || !client_pub_out ||
+        key_len == 0u || key_len > 1024u) {
+        return -1;
+    }
+    int rc = -1;
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *p = BN_bin2bn(prime, (int)key_len, NULL);
+    BIGNUM *g = BN_new();
+    BIGNUM *srv_pub = BN_bin2bn(server_pub, (int)key_len, NULL);
+    BIGNUM *priv = NULL;
+    BIGNUM *cli_pub = BN_new();
+    BIGNUM *shared = BN_new();
+    uint8_t *priv_bytes = malloc(key_len);
+    uint8_t *shared_bytes = malloc(key_len);
+    EVP_CIPHER_CTX *ectx = EVP_CIPHER_CTX_new();
+
+    if (!ctx || !p || !g || !srv_pub || !cli_pub || !shared ||
+        !priv_bytes || !shared_bytes || !ectx) {
+        goto done;
+    }
+    if (BN_set_word(g, (BN_ULONG)generator) != 1 ||
+        RAND_bytes(priv_bytes, (int)key_len) != 1) {
+        goto done;
+    }
+    priv_bytes[0] |= 0x01u;
+    priv = BN_bin2bn(priv_bytes, (int)key_len, NULL);
+    if (!priv) {
+        goto done;
+    }
+    if (BN_mod_exp(cli_pub, g, priv, p, ctx) != 1 ||
+        BN_mod_exp(shared, srv_pub, priv, p, ctx) != 1) {
+        goto done;
+    }
+    if (BN_bn2binpad(cli_pub, client_pub_out, (int)key_len) != (int)key_len ||
+        BN_bn2binpad(shared, shared_bytes, (int)key_len) != (int)key_len) {
+        goto done;
+    }
+
+    uint8_t md5_key[16];
+    unsigned int md_len = 0;
+    if (EVP_Digest(shared_bytes, key_len, md5_key, &md_len, EVP_md5(), NULL) != 1 ||
+        md_len != 16u) {
+        goto done;
+    }
+
+    uint8_t plain[128];
+    memset(plain, 0, sizeof(plain));
+    if (user) {
+        size_t ulen = strlen(user);
+        if (ulen > 63u) ulen = 63u;
+        memcpy(plain, user, ulen);
+    }
+    if (password) {
+        size_t plen = strlen(password);
+        if (plen > 63u) plen = 63u;
+        memcpy(plain + 64u, password, plen);
+    }
+
+    int outl1 = 0, outl2 = 0;
+    if (EVP_EncryptInit_ex(ectx, EVP_aes_128_ecb(), NULL, md5_key, NULL) != 1 ||
+        EVP_CIPHER_CTX_set_padding(ectx, 0) != 1 ||
+        EVP_EncryptUpdate(ectx, cipher_out, &outl1, plain, (int)sizeof(plain)) != 1 ||
+        EVP_EncryptFinal_ex(ectx, cipher_out + outl1, &outl2) != 1 ||
+        (outl1 + outl2) != 128) {
+        memset(plain, 0, sizeof(plain));
+        memset(md5_key, 0, sizeof(md5_key));
+        goto done;
+    }
+    memset(plain, 0, sizeof(plain));
+    memset(md5_key, 0, sizeof(md5_key));
+    rc = 0;
+
+done:
+    if (priv_bytes) { memset(priv_bytes, 0, key_len); free(priv_bytes); }
+    if (shared_bytes) { memset(shared_bytes, 0, key_len); free(shared_bytes); }
+    EVP_CIPHER_CTX_free(ectx);
+    BN_clear_free(priv);
+    BN_clear_free(shared);
+    BN_free(cli_pub);
+    BN_free(srv_pub);
+    BN_free(g);
+    BN_free(p);
+    BN_CTX_free(ctx);
+    return rc;
+}
+
+static int do_ard_auth(rfb_client_t *c, const char *user, const char *password) {
+    uint8_t hdr[4];
+    if (rfb_read_exact(c, hdr, 4) < 0) {
+        return -1;
+    }
+    uint16_t generator = rfb_get_be16(hdr);
+    uint16_t key_len   = rfb_get_be16(hdr + 2);
+    if (key_len == 0u || key_len > 1024u) {
+        rfb_set_err(c, "ARD auth invalid key_len=%u", (unsigned)key_len);
+        return -1;
+    }
+    uint8_t *prime = malloc(key_len);
+    uint8_t *srv_pub = malloc(key_len);
+    uint8_t *cli_pub = malloc(key_len);
+    if (!prime || !srv_pub || !cli_pub) {
+        free(prime); free(srv_pub); free(cli_pub);
+        rfb_set_err(c, "ARD auth out of memory");
+        return -1;
+    }
+    int rc = -1;
+    if (rfb_read_exact(c, prime, key_len) < 0 ||
+        rfb_read_exact(c, srv_pub, key_len) < 0) {
+        goto cleanup;
+    }
+    uint8_t cipher[128];
+    if (vnc_ard_compute_response(prime, srv_pub, generator, key_len,
+                                 user, password, cipher, cli_pub) < 0) {
+        rfb_set_err(c, "ARD auth DH/AES computation failed");
+        goto cleanup;
+    }
+    if (rfb_write_all(c, cipher, sizeof(cipher)) < 0 ||
+        rfb_write_all(c, cli_pub, key_len) < 0) {
+        goto cleanup;
+    }
+    rc = check_security_result(c);
+
+cleanup:
+    free(prime);
+    free(srv_pub);
+    free(cli_pub);
+    return rc;
+}
+#endif
+
+static int do_tight_auth(rfb_client_t *c, const char *password, bool *no_sec_result_out) {
+    *no_sec_result_out = false;
+    uint8_t nb[4];
+    if (rfb_read_exact(c, nb, 4) < 0) {
+        return -1;
+    }
+    uint32_t ntunnels = rfb_get_be32(nb);
+    if (ntunnels > 256u) {
+        rfb_set_err(c, "Tight auth invalid tunnel count %u", (unsigned)ntunnels);
+        return -1;
+    }
+    if (ntunnels > 0u) {
+        if (rfb_skip_bytes(c, (size_t)ntunnels * 16u) < 0) {
+            return -1;
+        }
+        uint8_t notunnel[4] = { 0, 0, 0, 0 };
+        if (rfb_write_all(c, notunnel, 4) < 0) {
+            return -1;
+        }
+    }
+
+    if (rfb_read_exact(c, nb, 4) < 0) {
+        return -1;
+    }
+    uint32_t nauth = rfb_get_be32(nb);
+    if (nauth > 256u) {
+        rfb_set_err(c, "Tight auth invalid auth count %u", (unsigned)nauth);
+        return -1;
+    }
+    if (nauth == 0u) {
+        *no_sec_result_out = (c->minor < 8u);
+        return (c->minor >= 8u) ? check_security_result(c) : 0;
+    }
+
+    bool has_none = false, has_vnc = false;
+    for (uint32_t i = 0; i < nauth; i++) {
+        uint8_t cap[16];
+        if (rfb_read_exact(c, cap, 16) < 0) {
+            return -1;
+        }
+        uint32_t code = rfb_get_be32(cap);
+        if (code == RFB_SEC_NONE)    has_none = true;
+        if (code == RFB_SEC_VNCAUTH) has_vnc  = true;
+    }
+
+    bool have_pw = (password && *password);
+    uint32_t chosen = 0u;
+    if (has_vnc && have_pw)      chosen = RFB_SEC_VNCAUTH;
+    else if (has_none)           chosen = RFB_SEC_NONE;
+    else if (has_vnc)            chosen = RFB_SEC_VNCAUTH;
+    else {
+        rfb_set_err(c, "Tight auth offered no supported sub-type");
+        return -1;
+    }
+    uint8_t cb[4];
+    rfb_put_be32(cb, chosen);
+    if (rfb_write_all(c, cb, 4) < 0) {
+        return -1;
+    }
+    if (c->verbose) {
+        fprintf(stderr, "panovnc: Tight auth sub-type %u selected\n", (unsigned)chosen);
+    }
+    if (chosen == RFB_SEC_VNCAUTH) {
+        return do_vnc_auth(c, password);
+    }
+    return (c->minor >= 8u) ? check_security_result(c) : 0;
+}
+
 static bool list_has_u32(const uint32_t *arr, size_t n, uint32_t v) {
     for (size_t i = 0; i < n; i++) {
         if (arr[i] == v) {
@@ -564,6 +770,7 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
     c->port = opts->port ? opts->port : 5900u;
     c->timeout_ms = (opts->timeout_ms > 0) ? opts->timeout_ms : 10000;
     c->verbose = opts->verbose;
+    c->enable_qemu_audio = opts->enable_qemu_audio;
 
     if (tcp_connect(c, c->host, c->port) < 0) {
         return -1;
@@ -627,21 +834,35 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
             return -1;
         }
         bool has_none = false, has_vnc = false, has_vencrypt = false;
+        bool has_tight = false, has_ard = false;
         for (uint8_t i = 0; i < nsec; i++) {
             if (secs[i] == RFB_SEC_NONE)     has_none = true;
             if (secs[i] == RFB_SEC_VNCAUTH)  has_vnc = true;
+            if (secs[i] == RFB_SEC_TIGHT)    has_tight = true;
             if (secs[i] == RFB_SEC_VENCRYPT) has_vencrypt = true;
+            if (secs[i] == RFB_SEC_ARD)      has_ard = true;
         }
         bool have_pw = (opts->password && *opts->password);
-        /* Prefer VeNCrypt (encrypted) when offered, else VNCAuth if password given, else None */
+        bool have_user = (opts->user && *opts->user);
+        /* Prefer VeNCrypt (encrypted) -> ARD (if creds) -> VNCAuth (if pw) -> Tight -> None */
         if (has_vencrypt) {
             chosen_sec = RFB_SEC_VENCRYPT;
+#ifdef HAVE_OPENSSL
+        } else if (has_ard && have_user && have_pw) {
+            chosen_sec = RFB_SEC_ARD;
+#endif
         } else if (has_vnc && have_pw) {
             chosen_sec = RFB_SEC_VNCAUTH;
+        } else if (has_tight) {
+            chosen_sec = RFB_SEC_TIGHT;
         } else if (has_none) {
             chosen_sec = RFB_SEC_NONE;
         } else if (has_vnc) {
             chosen_sec = RFB_SEC_VNCAUTH;
+#ifdef HAVE_OPENSSL
+        } else if (has_ard) {
+            chosen_sec = RFB_SEC_ARD;
+#endif
         } else {
             rfb_set_err(c, "no supported RFB security type offered by server");
             return -1;
@@ -653,6 +874,7 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
 
     c->auth_type = chosen_sec;
     int arc = -1;
+    bool tight_no_res = false;
     switch (chosen_sec) {
     case RFB_SEC_NONE:
         arc = (c->minor >= 8u) ? check_security_result(c) : 0;
@@ -660,13 +882,22 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
     case RFB_SEC_VNCAUTH:
         arc = do_vnc_auth(c, opts->password);
         break;
+    case RFB_SEC_TIGHT:
+        arc = do_tight_auth(c, opts->password, &tight_no_res);
+        break;
     case RFB_SEC_VENCRYPT:
         arc = do_vencrypt_auth(c, opts);
         break;
+#ifdef HAVE_OPENSSL
+    case RFB_SEC_ARD:
+        arc = do_ard_auth(c, opts->user, opts->password);
+        break;
+#endif
     default:
         rfb_set_err(c, "unsupported RFB security type %u", (unsigned)chosen_sec);
         return -1;
     }
+    (void)tight_no_res;
     if (arc < 0) {
         return -1;
     }
@@ -696,6 +927,20 @@ int rfb_connect(rfb_client_t *c, const rfb_connect_opts_t *opts) {
     if (rfb_fb_alloc(c, w, h) < 0) {
         rfb_set_err(c, "failed to allocate %ux%u framebuffer", (unsigned)w, (unsigned)h);
         return -1;
+    }
+
+    /* Tight security appends capability lists after ServerInit */
+    if (c->auth_type == RFB_SEC_TIGHT) {
+        uint8_t thdr[8];
+        if (rfb_read_exact(c, thdr, 8) < 0) {
+            return -1;
+        }
+        size_t n_s2c = (size_t)rfb_get_be16(thdr);
+        size_t n_c2s = (size_t)rfb_get_be16(thdr + 2);
+        size_t n_enc = (size_t)rfb_get_be16(thdr + 4);
+        if (rfb_skip_bytes(c, (n_s2c + n_c2s + n_enc) * 16u) < 0) {
+            return -1;
+        }
     }
 
     /* 4. Request 32-bit LE XRGB8888 pixel format + encodings */
@@ -820,6 +1065,9 @@ int rfb_send_encodings(rfb_client_t *c, const char *encodings_csv) {
     n = append_enc(encs, n, 32, RFB_ENC_EXT_DESKTOP_SZ);
     n = append_enc(encs, n, 32, RFB_ENC_DESKTOP_SIZE);
     n = append_enc(encs, n, 32, RFB_ENC_QEMU_EXT_KEY);
+    if (c->enable_qemu_audio) {
+        n = append_enc(encs, n, 32, RFB_ENC_QEMU_AUDIO);
+    }
     n = append_enc(encs, n, 32, RFB_ENC_LAST_RECT);
     n = append_enc(encs, n, 32, RFB_ENC_FENCE);
 
@@ -866,6 +1114,26 @@ int rfb_send_qemu_key_event(rfb_client_t *c, uint32_t keysym, uint32_t xt_code, 
     rfb_put_be16(msg + 2, down ? 1u : 0u);
     rfb_put_be32(msg + 4, keysym);
     rfb_put_be32(msg + 8, xt_code);
+    return rfb_write_all(c, msg, sizeof(msg));
+}
+
+int rfb_send_qemu_audio_set_fmt(rfb_client_t *c, uint8_t sample_fmt,
+                                uint8_t channels, uint32_t freq) {
+    uint8_t msg[10];
+    msg[0] = RFB_C2S_QEMU;
+    msg[1] = 1u; /* audio sub-message */
+    rfb_put_be16(msg + 2, 2u); /* SetFormat */
+    msg[4] = sample_fmt;       /* 3 = S16_LE */
+    msg[5] = channels;
+    rfb_put_be32(msg + 6, freq);
+    return rfb_write_all(c, msg, sizeof(msg));
+}
+
+int rfb_send_qemu_audio_enable(rfb_client_t *c, bool enable) {
+    uint8_t msg[4];
+    msg[0] = RFB_C2S_QEMU;
+    msg[1] = 1u; /* audio sub-message */
+    rfb_put_be16(msg + 2, enable ? 0u : 1u); /* 0=Enable, 1=Disable */
     return rfb_write_all(c, msg, sizeof(msg));
 }
 

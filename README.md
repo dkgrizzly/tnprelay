@@ -92,13 +92,19 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
     - Encodings: `Raw`, `CopyRect` (overlap-safe + direct `tnp_vdc_mem_blit()`), `RRE`, `Hextile`, `ZRLE` (`zlib`), `Tight` (Fill, Copy/Palette/Gradient, JPEG via `libjpeg`), `RichCursor` (G1 EP5 32×32 ARGB HW cursor), `DesktopSize`, `ExtendedDesktopSize`, `QEMU Extended Key Event`, and `Fence`.
     - Resolution negotiation: G1 EDID preferred (or `--geometry` override, `1024×768` fallback) → request remote `SetDesktopSize` if `ExtendedDesktopSize` supported → switch G1 preset timing if supported → centered letterbox fallback.
     - Input: G1 ISP1760 USB HID polling, US QWERTY KeySym + QEMU XT scancodes, Caps/Num/Scroll Lock LED sync, scroll buttons, and clean exit on disconnect or Pano button (`--reconnect <sec>` optional).
+  - **Milestone 2 (Audio + Extended Auth):**
+    - Audio (`--audio <auto|qemu|pipewire|none>`, `--no-audio`, `--audio-rate`, `--audio-socket`, `--audio-bin`): supports native RFB QEMU Audio (`-259`, `S16_LE` stereo → noise-shaped G1 EP3 `S8` mono) and automatic fallback to the standalone `pano-audio` PipeWire bridge (`AF_UNIX` `SOCK_SEQPACKET` IPC).
+    - Extended Auth: Apple Remote Desktop (`type 30`, DH + MD5 + AES-128-ECB via OpenSSL 3) and Tight security (`type 16`, tunnel/auth capability negotiation + post-`ServerInit` capability handling).
 
 ```sh
-# Basic VNC connection (EDID negotiation + USB HID + HW cursor):
+# Basic VNC connection (EDID negotiation + USB HID + HW cursor + auto audio):
 ./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --port 5900
 
 # Password file + self-signed VeNCrypt TLS:
 ./build/panovnc --ip 10.0.0.2 --host 10.0.0.10 --passwd-file ~/.vnc/passwd --tls-insecure
+
+# Apple Remote Desktop / macOS Screen Sharing:
+./build/panovnc --ip 10.0.0.2 --host 10.0.0.20 --port 5900 --user macuser --passwd-file ~/.vnc/ard.pw
 
 # Offline smoke test (no Pano hardware):
 ./build/panovnc --no-hardware --host 127.0.0.1:59 --max-frames 1 --verbose
@@ -106,7 +112,7 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 
 ## Roadmap
 
-- `panovnc` Milestone 1 complete; **Milestone 2** next: QEMU Audio (`-259`), PipeWire bridge (`pano-audio`), Apple ARD (`type 30`), and Tight (`type 16`) authentication.
+- `panovnc` Milestones 1 & 2 complete (core RFB 3.8, VeNCrypt/ARD/Tight auth, QEMU Audio, PipeWire bridge).
 - Follow-up relay: `panordp`, dispatched directly from `/etc/panologic/devices.conf`.
 
 ## Documentation
