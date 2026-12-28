@@ -16,8 +16,9 @@ This document describes the components, protocols, supported features, CLI flags
 | `pano-audio` | `src/panoaudio/` | Standalone PipeWire bridge daemon for G1 full-duplex audio (`AF_UNIX` `SOCK_SEQPACKET` IPC). |
 | `panovnc` | `src/panovnc/` | Clean-room C11 VNC (RFB 3.3/3.7/3.8) to TNP relay for G1. |
 | `panordp` | `src/panordp/` | FreeRDP 3 RDP to TNP relay for G1. |
+| `panospice` | `src/panospice/` | `spice-client-glib-2.0` SPICE to TNP relay for G1 (display, cursor, inputs, audio, login UI). |
 | `ui_gfx` | `include/tnp/ui_gfx.h`, `src/common/ui_gfx.c` | Shared XRGB8888 rendering, font, background loader, cursor, keyboard, and layout primitives. |
-| `login_ui` | `include/tnp/login_ui.h`, `src/common/login_ui.c` | Shared interactive on-screen login window for `panovnc`, `panordp`, and `lightdm-pano-greeter`. |
+| `login_ui` | `include/tnp/login_ui.h`, `src/common/login_ui.c` | Shared interactive on-screen login window for `panovnc`, `panordp`, `panospice`, and `lightdm-pano-greeter`. |
 | `panochooser` | `src/panochooser/` | On-screen session/host chooser for G1 with two-stage screensaver/blanking idle pipeline. |
 | `panosaver` | `src/panosaver/` | `Xpano` screensaver wrapper (`auto`, `xlock`, `xscreensaver`, `builtin`, or custom command). |
 | `lightdm-pano-greeter` | `src/lightdm-greeter/` | Pure C11 + `libX11` LightDM greeter speaking LightDM's binary IPC protocol directly. |
@@ -158,7 +159,33 @@ FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`
 
 ---
 
-## 6. Shared UI Primitives and Login GUI (`ui_gfx`, `login_ui`)
+## 6. SPICE Relay (`panospice`, Milestone 1)
+
+`libspice-client-glib-2.0` SPICE to TNP relay for stock Pano Logic G1 clients (`src/panospice/`). Rejects non-G1 boards (`cfg[0x00] != TNP_BOARD_G1`) before any hardware initialization. Reuses `src/panordp/{keymap,util,audio}.c` and the shared `login_ui` on a single GLib `GMainLoop`.
+
+- **Display & Resize:** Supports `SPICE_SURFACE_FMT_32_xRGB`, `32_ARGB`, `16_565`, and `16_555` (both positive and negative strides). Reads G1 EDID preferred mode (`--geometry` override, `1024×768` fallback), switches G1 preset timings when possible (centered letterbox fallback), and requests guest monitor resize over `vdagent` when `agent-connected` is true.
+- **Cursor & Input:** G1 EP5 32×32 ARGB hardware cursor (`--no-hw-cursor` to disable, cropped/hotspot-clamped) and G1 ISP1760 USB HID keyboard/mouse forwarding (`--no-usb`, `--view-only`, XT Set-1 `0x100|xt` scancodes, client and server mouse modes, scroll wheel buttons, bidirectional Lock LED sync).
+- **Audio (`Playback`, `Record`, PipeWire):** Native SPICE `Playback` and `Record` channels resampled and noise-shaped to G1 WM8750BL/EP3 (`S8` mono), with volume/mute synchronization. Flags: `--audio <auto|spice|pipewire|none>` (default `auto`), `--no-audio`, `--no-mic`, `--audio-rate <48000|44100|22050|8000>`, `--audio-socket <path>`, `--audio-bin <path>`.
+- **TLS & Interactive Login GUI:** Supports `--port`, `--tls-port`, `--unix-path`, `--ca-file`, `--host-subject`, `--tls-insecure`, `--user`, `--passwd-file`, and `$PANO_SPICE_PASSWORD`. On `SPICE_CHANNEL_ERROR_AUTH`, automatically selects compact Password-only mode (ticket auth) or Username + Password mode (SASL), honoring `--login-gravity`, `--login-margin`, `--login-background`, `--no-hostname`, and `--login-timeout <n>[s|m]`.
+- **Milestone 2 Note:** CLI already accepts `--usb-mode <all|non-hid|inputs>`, `--usb-allow <VID:PID>`, and `--usb-deny <VID:PID>`; G1 ISP1760 `USBREDIR` channel bridging lands in Milestone 2.
+
+```sh
+# Basic SPICE connection (EDID negotiation + USB HID + HW cursor + auto audio):
+./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900
+
+# TLS with CA verification and password file:
+./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --tls-port 5901 --ca-file ca.pem --passwd-file ~/.spice/pw
+
+# Interactive login prompt with timeout (returns 0 to panochooser on inactivity):
+./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900 --login-timeout 2m
+
+# Offline smoke test (no Pano hardware):
+./build/panospice --no-hardware --host 127.0.0.1 --port 15930 --max-frames 2 --verbose
+```
+
+---
+
+## 7. Shared UI Primitives and Login GUI (`ui_gfx`, `login_ui`)
 
 Low-level drawing, layout, and input primitives live in `include/tnp/ui_gfx.h` and `src/common/ui_gfx.c` and are shared across `login_ui`, `panochooser`, and `lightdm-pano-greeter`. `login_ui` (`include/tnp/login_ui.h`, `src/common/login_ui.c`) builds the self-contained XRGB8888 login window and USB HID input state machine on top of `ui_gfx` without adding PNG, JPEG, X11, or math dependencies to `libtnp.a`.
 
@@ -171,7 +198,7 @@ Low-level drawing, layout, and input primitives live in `include/tnp/ui_gfx.h` a
 - **Card Modes & Dimensions:**
   - Username + Password (default for `panordp`, `panovnc` `VeNCrypt Plain`/`ARD`, and `lightdm-pano-greeter`): `460×232` (with hostname header) or `460×202` (`--no-hostname`). Accepts `DOMAIN\user` in the Username box for RDP.
   - Password-only (compact mode for `panovnc` `VNCAuth`/`TLSVnc`/`X509Vnc`): `460×158` (with hostname header) or `460×128` (`--no-hostname`). Tab cycles strictly between Password and Submit.
-- **CLI Options (shared by `panovnc` and `panordp`):**
+- **CLI Options (shared by `panovnc`, `panordp`, and `panospice`):**
   - `--login-gravity <nw|n|ne|e|se|s|sw|w|c>`: window anchor position (default `c`).
   - `--login-margin <N|X,Y>`: distance in pixels from screen edges (default `32,32`).
   - `--login-background <path>`: optional `.png` or `.jpg` image, aspect-preserving cover-scaled behind the window (solid black fallback if omitted or if image libs are absent).
@@ -181,7 +208,7 @@ Low-level drawing, layout, and input primitives live in `include/tnp/ui_gfx.h` a
 
 ---
 
-## 7. Session Chooser (`panochooser`)
+## 8. Session Chooser (`panochooser`)
 
 On-screen session and host chooser for stock Pano Logic G1 clients (`src/panochooser/`), matching the rounded sky-blue styling of `panordp`/`panovnc` via `ui_gfx`.
 
@@ -206,7 +233,7 @@ On-screen session and host chooser for stock Pano Logic G1 clients (`src/panocho
 
 ---
 
-## 8. Screensaver Wrapper (`panosaver`)
+## 9. Screensaver Wrapper (`panosaver`)
 
 Lightweight launcher (`src/panosaver/main.c`) that starts `Xpano` with a screensaver backend and exits on user input so control returns to `panochooser`.
 
@@ -230,7 +257,7 @@ Lightweight launcher (`src/panosaver/main.c`) that starts `Xpano` with a screens
 
 ---
 
-## 9. LightDM Greeter (`lightdm-pano-greeter`)
+## 10. LightDM Greeter (`lightdm-pano-greeter`)
 
 Pure C11 + `libX11` LightDM greeter (`src/lightdm-greeter/`) reusing `login_ui` so LightDM logins match `panordp` and `panovnc` without GTK, GLib, or `liblightdm-gobject` dependencies.
 
@@ -241,7 +268,7 @@ Pure C11 + `libX11` LightDM greeter (`src/lightdm-greeter/`) reusing `login_ui` 
 
 ---
 
-## 10. References
+## 11. References
 
 - [`PROTOCOL_NOTES.md`](PROTOCOL_NOTES.md) — verified G1/G2 TNP register maps, I2C controllers, G1 ISP1760 EP4 format, G1 WM8750BL/EP3 audio protocol, and current G2 DVI/USB findings.
 - [`../etc/discovery.conf.example`](../etc/discovery.conf.example) — sample `panod` daemon configuration.

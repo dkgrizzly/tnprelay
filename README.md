@@ -1,6 +1,6 @@
 # tnprelay
 
-`tnprelay` is a C11 software suite for stock Pano Logic zero clients that use the TNP protocol. It includes `panod`, `panotest`, `panochooser`, `panosaver`, `lightdm-pano-greeter`, and three relays: `Xpano`, `panovnc`, and `panordp`.
+`tnprelay` is a C11 software suite for stock Pano Logic zero clients that use the TNP protocol. It includes `panod`, `panotest`, `panochooser`, `panosaver`, `lightdm-pano-greeter`, and four relays: `Xpano`, `panovnc`, `panordp`, and `panospice`.
 
 For protocol details, supported features, and all command flags, see [`docs/FEATURES.md`](docs/FEATURES.md) and [`docs/PROTOCOL_NOTES.md`](docs/PROTOCOL_NOTES.md).
 
@@ -8,7 +8,7 @@ For protocol details, supported features, and all command flags, see [`docs/FEAT
 
 | Variant | Board ID (`cfg[0x00]`) | FPGA | Support Status | Notes |
 | --- | --- | --- | --- | --- |
-| Pano G1 | `0x00050000` | `XC3S1600E` | **Full** | Video, cursor, USB HID, audio, `Xpano`, `panovnc`, and `panordp` work. |
+| Pano G1 | `0x00050000` | `XC3S1600E` | **Full** | Video, cursor, USB HID, audio, `Xpano`, `panovnc`, `panordp`, and `panospice` work. |
 | Pano G1+ | `0x10010001` | `XC6SLX100` | Untested | No test unit is available. The code guards G1 hardware access to `0x00050000`. |
 | Pano G2 Rev B | `0x08010000` | `XC6SLX150` | Partial | Discovery, EP0 reads, EDID, and LEDs work. No DVI output or USB yet. |
 | Pano G2 Rev C | `0x08010002` | `XC6SLX100` | Untested | Same G2 family as Rev B. No test unit is available. |
@@ -36,8 +36,9 @@ The `Makefile` detects these libraries with `pkg-config` and skips optional targ
 - `pano-audio` (PipeWire audio bridge): `libpipewire-0.3-dev` (runtime: `pipewire` and a session manager such as `wireplumber`)
 - `panovnc`: `zlib1g-dev`, `libjpeg-dev` (or `libjpeg62-turbo-dev`), `libssl-dev`
 - `panordp`: `freerdp3-dev`, `libwinpr3-dev`
+- `panospice`: `libspice-client-glib-2.0-dev`, `libusbredirparser-dev`
 - `panosaver` and `lightdm-pano-greeter`: `libx11-dev` (optional runtime for `panosaver`: `xlock` or `xscreensaver`)
-- Background images (`panovnc`, `panordp`, `panochooser`, `lightdm-pano-greeter`): `libpng-dev`, `libjpeg-dev`
+- Background images (`panovnc`, `panordp`, `panospice`, `panochooser`, `lightdm-pano-greeter`): `libpng-dev`, `libjpeg-dev`
 
 ## Quick Start
 
@@ -80,6 +81,10 @@ You can start each relay directly with the IP address of a Pano G1 device:
 - Connect to an RDP server (prompts on screen if the server asks for NLA credentials):
   ```sh
   ./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --port 3389
+  ```
+- Connect to a SPICE server (prompts on screen if the server asks for credentials):
+  ```sh
+  ./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900
   ```
 - Open the session chooser on a Pano G1 device:
   ```sh

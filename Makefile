@@ -70,7 +70,18 @@ HAVE_LIBPNG  := $(shell pkg-config --exists libpng && echo 1 || echo 0)
 HAVE_LIBJPEG := $(shell pkg-config --exists libjpeg && echo 1 || echo 0)
 HAVE_OPENSSL := $(shell pkg-config --exists openssl && echo 1 || echo 0)
 HAVE_FREERDP3 := $(shell pkg-config --exists freerdp3 freerdp-client3 winpr3 && echo 1 || echo 0)
-HAVE_X11 := $(shell pkg-config --exists x11 && echo 1 || echo 0)
+HAVE_SPICE    := $(shell pkg-config --exists spice-client-glib-2.0 && echo 1 || echo 0)
+HAVE_USBREDIR := $(shell pkg-config --exists libusbredirparser-0.5 && echo 1 || echo 0)
+HAVE_X11      := $(shell pkg-config --exists x11 && echo 1 || echo 0)
+
+SPICE_CFLAGS := \
+	$(if $(filter 1,$(HAVE_SPICE)),$(shell pkg-config --cflags spice-client-glib-2.0),) \
+	$(if $(filter 1,$(HAVE_USBREDIR)),-DHAVE_USBREDIR $(shell pkg-config --cflags libusbredirparser-0.5),) \
+	$(if $(filter 1,$(HAVE_OPENSSL)),-DHAVE_OPENSSL $(shell pkg-config --cflags openssl),)
+SPICE_LIBS := \
+	$(if $(filter 1,$(HAVE_SPICE)),$(shell pkg-config --libs spice-client-glib-2.0),) \
+	$(if $(filter 1,$(HAVE_USBREDIR)),$(shell pkg-config --libs libusbredirparser-0.5),) \
+	$(if $(filter 1,$(HAVE_OPENSSL)),$(shell pkg-config --libs openssl),)
 
 X11_CFLAGS := $(if $(filter 1,$(HAVE_X11)),$(shell pkg-config --cflags x11),)
 X11_LIBS   := $(if $(filter 1,$(HAVE_X11)),$(shell pkg-config --libs x11),)
@@ -129,6 +140,9 @@ LDM_GREETER_SRCS := \
 LDM_GREETER_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(LDM_GREETER_SRCS))
 PANORDP_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANORDP_LIB_SRCS))
 
+PANOSPICE_UTIL_OBJ := $(OBJDIR)/src/panospice/spice_util.o
+PANOSPICE_MAIN_OBJ := $(OBJDIR)/src/panospice/main.o
+
 LIBTNP_OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(LIBTNP_SRCS))
 PANOD_OBJS    := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOD_SRCS))
 PANOTEST_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOTEST_SRCS))
@@ -144,6 +158,7 @@ TEST_USB_OBJ    := $(OBJDIR)/tests/test_usb.o
 TEST_AUDIO_OBJ  := $(OBJDIR)/tests/test_audio.o
 TEST_VNC_OBJ     := $(OBJDIR)/tests/test_vnc.o
 TEST_RDP_OBJ     := $(OBJDIR)/tests/test_rdp.o
+TEST_SPICE_OBJ   := $(OBJDIR)/tests/test_spice.o
 TEST_CHOOSER_OBJ := $(OBJDIR)/tests/test_chooser.o
 TEST_GREETER_OBJ := $(OBJDIR)/tests/test_greeter.o
 PANOD_LIB_OBJS   := $(filter-out $(OBJDIR)/src/panod/main.o,$(PANOD_OBJS))
@@ -156,6 +171,7 @@ XPANO           := $(BUILD)/Xpano
 PANO_AUDIO      := $(BUILD)/pano-audio
 PANOVNC         := $(BUILD)/panovnc
 PANORDP         := $(BUILD)/panordp
+PANOSPICE       := $(BUILD)/panospice
 PANOCHOOSER     := $(BUILD)/panochooser
 PANOSAVER       := $(BUILD)/panosaver
 LIGHTDM_GREETER := $(BUILD)/lightdm-pano-greeter
@@ -168,12 +184,13 @@ TEST_USB        := $(BUILD)/test_usb
 TEST_AUDIO      := $(BUILD)/test_audio
 TEST_VNC        := $(BUILD)/test_vnc
 TEST_RDP        := $(BUILD)/test_rdp
+TEST_SPICE      := $(BUILD)/test_spice
 TEST_CHOOSER    := $(BUILD)/test_chooser
 TEST_GREETER    := $(BUILD)/test_greeter
 
 .PHONY: all test install clean
 
-all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANOVNC) $(PANOCHOOSER) $(PANO_DRV) $(PANO_INPUT_DRV) $(if $(filter 1,$(HAVE_PIPEWIRE)),$(PANO_AUDIO),) $(if $(filter 1,$(HAVE_FREERDP3)),$(PANORDP),) $(if $(filter 1,$(HAVE_X11)),$(PANOSAVER) $(LIGHTDM_GREETER),)
+all: $(LIBTNP) $(PANOD) $(PANOTEST) $(PANOSIM) $(XPANO) $(PANOVNC) $(PANOCHOOSER) $(PANO_DRV) $(PANO_INPUT_DRV) $(if $(filter 1,$(HAVE_PIPEWIRE)),$(PANO_AUDIO),) $(if $(filter 1,$(HAVE_FREERDP3)),$(PANORDP),) $(if $(filter 1,$(HAVE_SPICE)),$(PANOSPICE),) $(if $(filter 1,$(HAVE_X11)),$(PANOSAVER) $(LIGHTDM_GREETER),)
 
 $(LIBTNP): $(LIBTNP_OBJS)
 	@mkdir -p $(dir $@)
@@ -283,6 +300,26 @@ $(TEST_RDP): $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LDLIBS) $(LOGIN_IMG_LIBS) -lm
 
+$(PANOSPICE_UTIL_OBJ): src/panospice/spice_util.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANOSPICE_MAIN_OBJ): src/panospice/main.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations $(SPICE_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANOSPICE): $(PANOSPICE_MAIN_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LIBTNP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOSPICE_MAIN_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LIBTNP) $(LDLIBS) $(SPICE_LIBS) $(LOGIN_IMG_LIBS) -lm
+
+$(TEST_SPICE_OBJ): tests/test_spice.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(TEST_SPICE): $(TEST_SPICE_OBJ) $(PANOSPICE_UTIL_OBJ)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_SPICE_OBJ) $(PANOSPICE_UTIL_OBJ) $(LDLIBS)
+
 $(PANOCHOOSER): $(PANOCHOOSER_OBJS) $(OBJDIR)/src/panod/argv.o $(UI_GFX_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOCHOOSER_OBJS) $(OBJDIR)/src/panod/argv.o $(UI_GFX_OBJ) $(LIBTNP) $(LDLIBS) $(LOGIN_IMG_LIBS) -lm
@@ -317,7 +354,7 @@ $(OBJDIR)/%.o: %.c
 
 -include $(shell find $(OBJDIR) -name '*.d' 2>/dev/null)
 
-test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO) $(TEST_VNC) $(TEST_RDP) $(TEST_CHOOSER) $(TEST_GREETER)
+test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO) $(TEST_VNC) $(TEST_RDP) $(TEST_SPICE) $(TEST_CHOOSER) $(TEST_GREETER)
 	./$(TEST_CODEC)
 	./$(TEST_CONFIG)
 	./$(TEST_VDC)
@@ -325,6 +362,7 @@ test: all $(TEST_CODEC) $(TEST_CONFIG) $(TEST_VDC) $(TEST_USB) $(TEST_AUDIO) $(T
 	./$(TEST_AUDIO)
 	./$(TEST_VNC)
 	./$(TEST_RDP)
+	./$(TEST_SPICE)
 	./$(TEST_CHOOSER)
 	./$(TEST_GREETER)
 	./tests/run_integration.sh
@@ -340,6 +378,7 @@ install: all
 	$(if $(filter 1,$(HAVE_X11)),install -m 0755 $(PANOSAVER) $(DESTDIR)$(BINDIR)/panosaver,)
 	$(if $(filter 1,$(HAVE_X11)),install -m 0755 $(LIGHTDM_GREETER) $(DESTDIR)$(BINDIR)/lightdm-pano-greeter,)
 	$(if $(filter 1,$(HAVE_FREERDP3)),install -m 0755 $(PANORDP) $(DESTDIR)$(BINDIR)/panordp,)
+	$(if $(filter 1,$(HAVE_SPICE)),install -m 0755 $(PANOSPICE) $(DESTDIR)$(BINDIR)/panospice,)
 	$(if $(filter 1,$(HAVE_PIPEWIRE)),install -m 0755 $(PANO_AUDIO) $(DESTDIR)$(BINDIR)/pano-audio,)
 	install -m 0755 $(PANO_DRV) $(DESTDIR)$(XORG_MODDIR)/drivers/pano_drv.so
 	install -m 0755 $(PANO_INPUT_DRV) $(DESTDIR)$(XORG_MODDIR)/input/panoinput_drv.so
