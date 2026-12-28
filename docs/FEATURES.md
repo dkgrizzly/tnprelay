@@ -16,7 +16,11 @@ This document describes the components, protocols, supported features, CLI flags
 | `pano-audio` | `src/panoaudio/` | Standalone PipeWire bridge daemon for G1 full-duplex audio (`AF_UNIX` `SOCK_SEQPACKET` IPC). |
 | `panovnc` | `src/panovnc/` | Clean-room C11 VNC (RFB 3.3/3.7/3.8) to TNP relay for G1. |
 | `panordp` | `src/panordp/` | FreeRDP 3 RDP to TNP relay for G1. |
-| `login_ui` | `include/tnp/login_ui.h`, `src/common/login_ui.c` | Shared interactive on-screen login window for `panovnc` and `panordp`. |
+| `ui_gfx` | `include/tnp/ui_gfx.h`, `src/common/ui_gfx.c` | Shared XRGB8888 rendering, font, background loader, cursor, keyboard, and layout primitives. |
+| `login_ui` | `include/tnp/login_ui.h`, `src/common/login_ui.c` | Shared interactive on-screen login window for `panovnc`, `panordp`, and `lightdm-pano-greeter`. |
+| `panochooser` | `src/panochooser/` | On-screen session/host chooser for G1 with two-stage screensaver/blanking idle pipeline. |
+| `panosaver` | `src/panosaver/` | `Xpano` screensaver wrapper (`auto`, `xlock`, `xscreensaver`, `builtin`, or custom command). |
+| `lightdm-pano-greeter` | `src/lightdm-greeter/` | Pure C11 + `libX11` LightDM greeter speaking LightDM's binary IPC protocol directly. |
 
 ---
 
@@ -34,7 +38,7 @@ This document describes the components, protocols, supported features, CLI flags
 ### `panod` (`src/panod/`)
 - Multi-interface L2 broadcast and routed unicast/CIDR discovery.
 - Strict `/etc/panologic/devices.conf` lookup: exact MAC section (case-insensitive, `:` or `-`) or `[default]` fallback, with **no inheritance**.
-- Direct `execv()` child launch (no shell) with `%i`, `%m`, `%M`, `%b`, `%B`, `%r`, `%s`, `%%` placeholders and `PANO_*` environment variables.
+- Direct `execv()` child launch (no shell) with `%i`, `%m`, `%M`, `%b`, `%B`, `%r`, `%s`, `%g` (optional `WxH` geometry), `%%` placeholders and `PANO_*` environment variables.
 - Dual-mode `autoconnect = false` button trigger (`DGRAM MemRead(0x00ff)` with automatic fallback to an idle TNP session interrupt watcher for stock G2 firmware that ignores `DGRAM MemRead`).
 - Exponential restart backoff on child exits.
 - Hot-reload via `SIGHUP` and `inotify` (keeps unchanged relays running, restarts changed entries, stops disabled entries, rejects invalid configs).
@@ -100,7 +104,7 @@ Clean-room C11 VNC (`RFB 3.3 / 3.7 / 3.8`) to TNP relay for stock Pano Logic G1 
 - **Resolution Negotiation:** Uses G1 EDID preferred mode (or `--geometry` override, `1024×768` fallback) → sends `SetDesktopSize` if `ExtendedDesktopSize` is supported → switches G1 preset timing if available → centered letterbox fallback.
 - **Input:** G1 ISP1760 USB HID polling, US QWERTY KeySym + QEMU XT scancodes, Caps/Num/Scroll Lock LED sync, scroll buttons, and clean exit on disconnect or Pano button (`--reconnect <sec>` optional).
 - **Audio:** `--audio <auto|qemu|pipewire|none>` (default `auto`), `--no-audio`, `--audio-rate <hz>`, `--audio-socket <path>`, `--audio-bin <path>`. Supports native RFB QEMU Audio (`-259`, `S16_LE` stereo → noise-shaped G1 EP3 `S8` mono) and automatic fallback to `pano-audio` over `AF_UNIX` `SOCK_SEQPACKET` IPC.
-- **Adaptive Interactive Login GUI:** Uses probe-first RFB auth detection so missing credentials prompt locally on the G1 without consuming failed-auth attempts or timing out the server. Auto-adapts between compact Password-only mode (`VNCAuth`/`TLSVnc`/`X509Vnc`) and Username + Password mode (`VeNCrypt Plain`/`ARD`). Initializes G1 USB HID for login even under `--view-only` (unless `--no-usb`), then suppresses forwarding during the session. Exits with an error on missing/bad credentials only under `--no-hardware` or when USB HID is unavailable.
+- **Adaptive Interactive Login GUI:** Uses probe-first RFB auth detection so missing credentials prompt locally on the G1 without consuming failed-auth attempts or timing out the server. Auto-adapts between compact Password-only mode (`VNCAuth`/`TLSVnc`/`X509Vnc`) and Username + Password mode (`VeNCrypt Plain`/`ARD`). Initializes G1 USB HID for login even under `--view-only` (unless `--no-usb`), then suppresses forwarding during the session. Supports `--login-timeout <n>[s|m]`, resetting on any HID input and exiting `0` (after zeroing passwords) so control can return to `panochooser`. Exits with an error on missing/bad credentials only under `--no-hardware` or when USB HID is unavailable.
 
 ```sh
 # Basic VNC connection (EDID negotiation + USB HID + HW cursor + auto audio):
@@ -130,7 +134,7 @@ FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`
 - **Cursor & Input:** G1 EP5 32×32 ARGB hardware cursor (`--no-hw-cursor` to disable, large-pointer crop and hotspot clamping) and G1 ISP1760 USB HID keyboard/mouse forwarding (`--no-usb`, `--view-only`, XT Set-1 extended scancodes, Lock LED ↔ `KBD_SYNC_*` sync).
 - **Concurrency:** Recursive mutex protects G1 session, USB, and framebuffer state across FreeRDP worker threads alongside `MSG_DONTWAIT` socket reads.
 - **Audio (`RDPSND`, `AUDIN`, PipeWire):** Custom FreeRDP 3 `pano` backends for `RDPSND` playback (stereo/mono `S16_LE` resampled and noise-shaped to G1 WM8750BL/EP3 `S8` mono, with volume/mute sync) and `AUDIN` mic capture (G1 EP3 capture resampled to the negotiated RDP PCM format). Flags: `--audio <auto|rdp|pipewire|none>` (default `auto`), `--no-audio`, `--no-mic`, `--audio-rate <48000|44100|22050|8000>`, `--audio-socket <path>`, `--audio-bin <path>`. `--audio pipewire` removes static `rdpsnd` and bridges G1 audio to `pano-audio`.
-- **Interactive NLA Login GUI:** Probe-first `AuthenticateEx` aborts immediately when NLA requires credentials and none are supplied, preventing server timeouts while the user types. Accepts `DOMAIN\user` in the Username field, displays auth error feedback, and retries on failure or disconnect.
+- **Interactive NLA Login GUI:** Probe-first `AuthenticateEx` aborts immediately when NLA requires credentials and none are supplied, preventing server timeouts while the user types. Accepts `DOMAIN\user` in the Username field, displays auth error feedback, and retries on failure or disconnect. Supports `--login-timeout <n>[s|m]`, resetting on any HID input and exiting `0` (after zeroing passwords) so control can return to `panochooser`.
 
 ```sh
 # Basic RDP connection (EDID negotiation + USB HID + HW cursor + RDPSND/AUDIN):
@@ -154,29 +158,95 @@ FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`
 
 ---
 
-## 6. Shared Interactive Login GUI (`include/tnp/login_ui.h`, `src/common/login_ui.c`)
+## 6. Shared UI Primitives and Login GUI (`ui_gfx`, `login_ui`)
 
-Self-contained XRGB8888 renderer and USB HID input state machine shared by `panovnc` and `panordp` (does not add PNG/JPEG/math dependencies to `libtnp.a`).
+Low-level drawing, layout, and input primitives live in `include/tnp/ui_gfx.h` and `src/common/ui_gfx.c` and are shared across `login_ui`, `panochooser`, and `lightdm-pano-greeter`. `login_ui` (`include/tnp/login_ui.h`, `src/common/login_ui.c`) builds the self-contained XRGB8888 login window and USB HID input state machine on top of `ui_gfx` without adding PNG, JPEG, X11, or math dependencies to `libtnp.a`.
 
+- **`ui_gfx` Helpers:** XRGB8888 alpha-blended rounded rectangles and lines, clean-room geometric stroke font, blurred SDF drop shadows, 3-state circular arrow button, aspect-preserving PNG/JPEG cover-scaled background loader, 32×32 ARGB32 cursor builder, `ui_kbd_state_t`/ASCII keyboard helpers, and `ui_parse_gravity`, `ui_parse_margin`, `ui_parse_duration_sec`, and `ui_place_rect`.
 - **Visual Design:** Darkened sky-blue rounded window (`#509BCE` → `#357FB6`, border `#81B8D9`), clean-room geometric stroke font, smooth blurred SDF drop shadows behind labels, and a red status pill for auth/connection errors.
 - **3-State Submit Button:** Circular right-arrow button vertically centered on the Password field:
   - Inactive: transparent (window blue shows through), white outline and white arrow.
   - Hover or keyboard focus: yellow fill (`#FFD43B`) and black arrow (white focus ring when focused).
   - Pressed: black fill, yellow outline, and yellow arrow.
 - **Card Modes & Dimensions:**
-  - Username + Password (default for `panordp` and `panovnc` `VeNCrypt Plain`/`ARD`): `460×232` (with hostname header) or `460×202` (`--no-hostname`). Accepts `DOMAIN\user` in the Username box for RDP.
+  - Username + Password (default for `panordp`, `panovnc` `VeNCrypt Plain`/`ARD`, and `lightdm-pano-greeter`): `460×232` (with hostname header) or `460×202` (`--no-hostname`). Accepts `DOMAIN\user` in the Username box for RDP.
   - Password-only (compact mode for `panovnc` `VNCAuth`/`TLSVnc`/`X509Vnc`): `460×158` (with hostname header) or `460×128` (`--no-hostname`). Tab cycles strictly between Password and Submit.
 - **CLI Options (shared by `panovnc` and `panordp`):**
   - `--login-gravity <nw|n|ne|e|se|s|sw|w|c>`: window anchor position (default `c`).
   - `--login-margin <N|X,Y>`: distance in pixels from screen edges (default `32,32`).
   - `--login-background <path>`: optional `.png` or `.jpg` image, aspect-preserving cover-scaled behind the window (solid black fallback if omitted or if image libs are absent).
   - `--no-hostname`: hide the hostname/IP header and divider line.
+  - `--login-timeout <n>[s|m]`: inactivity timeout on the login screen; resets on any HID input and exits `0` to return control to `panochooser`.
 - **Security:** Password buffers are zeroed on failure retry, reconnect, and exit.
 
 ---
 
-## 7. References
+## 7. Session Chooser (`panochooser`)
+
+On-screen session and host chooser for stock Pano Logic G1 clients (`src/panochooser/`), matching the rounded sky-blue styling of `panordp`/`panovnc` via `ui_gfx`.
+
+- **Board Guard:** Checks `cfg[0x00] == TNP_BOARD_G1` before any G1 video or USB initialization.
+- **Configuration & Live Reload:** Reads an INI file (`--config /etc/panologic/chooser.conf`) containing an optional `[chooser]` section (`title`, `gravity`, `margin`, `background`, `no_title`, `saver_after`, `blank_after`, `saver_command`) and one `[Session Label]` section per entry (`description`, `command`). Also accepts repeatable `--entry "Label[|Description]=command"` flags. Reloads configuration cleanly on `SIGHUP`.
+- **Direct Launch & Geometry Pass-Through:** Expands placeholders (`%i`, `%m`, `%M`, `%b`, `%B`, `%r`, `%s`, `%g`, `%%`) via `src/panod/argv.c` and launches selected commands directly with `execv()` (no shell). When `--geometry <WxH>` is set, `panochooser` substitutes `%g` in session commands and passes `--geometry %g` to auto-launched `panosaver`.
+- **Two-Stage Idle Pipeline:**
+  - `--saver-after <n>[s|m]`: launches `panosaver` (or `--saver-cmd` / `saver_command`) after the idle threshold; resumes the chooser when `panosaver` exits on user input.
+  - `--blank-after <n>[s|m]`: stops `panosaver` if running and puts the monitor to sleep (`VGA_CTRL=0`) until USB HID input or a Pano button press.
+- **Controls:** Up/Down, Home/End, PageUp/PageDown, `1`–`9` quick-select, Tab (toggle focus between list and launch button), Enter/Space, mouse click/double-click, launch button click, and scroll wheel (displays up to 6 visible rows at a time).
+- **CLI Flags:** `--ip <addr>`, `--tnp-port <port>`, `--mac <mac>`, `--config <path>`, `--entry <L[|D]=cmd>`, `--title <text>`, `--geometry <WxH>`, `--menu-gravity <nw|n|ne|e|se|s|sw|w|c>`, `--menu-margin <N|X,Y>`, `--menu-background <path>`, `--no-title`, `--saver-after <n>[s|m]`, `--blank-after <n>[s|m]`, `--saver-cmd <cmd>`, `--no-hw-cursor`, `--duration <sec>`, `--verbose`.
+
+```sh
+# Launch chooser using config file:
+./build/panochooser --ip 10.0.0.2 --config /etc/panologic/chooser.conf
+
+# Inline entries with two-stage screensaver/blanking and fixed geometry:
+./build/panochooser --ip 10.0.0.2 --geometry 1024x768 \
+  --entry "Office RDP=panordp --ip %i --geometry %g --host 10.0.0.11 --login-timeout 2m" \
+  --menu-gravity c --saver-after 5m --blank-after 15m
+```
+
+---
+
+## 8. Screensaver Wrapper (`panosaver`)
+
+Lightweight launcher (`src/panosaver/main.c`) that starts `Xpano` with a screensaver backend and exits on user input so control returns to `panochooser`.
+
+- **Lifecycle:** Outer process spawns `Xpano` targeting its own `--_inner` X11 watcher mode. After a short settle period, the watcher polls `XQueryPointer` and `XQueryKeymap` and exits cleanly on mouse motion, clicks, or key presses, tearing down the screensaver and `Xpano`.
+- **Backends (`--backend`):**
+  - `auto` (default): prefers `xlock`, then `xscreensaver`, then `builtin`.
+  - `xlock`: runs `xlock` (optional `--mode <name>`).
+  - `xscreensaver`: launches an `xscreensaver` hack/daemon.
+  - `builtin`: built-in lightweight X11 animated saver (no extra packages required).
+  - `cmd`: runs a custom command supplied via `--saver-cmd <cmd>`.
+- **Configuration File:** Reads `/etc/panologic/saver.conf` if present (or `--config <path>`, required if specified explicitly). Supports `backend`, `mode`, `saver_cmd`, `xpano_bin`, `geometry`, and `duration` under `[saver]`. Command-line flags override config file values.
+- **CLI Flags:** `--config <path>`, `--ip <addr>`, `--tnp-port <port>`, `--mac <mac>`, `--geometry <WxH>`, `--xpano-bin <path>`, `--backend <name>`, `--mode <name>`, `--saver-cmd <cmd>`, `--no-hardware`, `--duration <sec>`, `--verbose`.
+
+```sh
+# Auto-detect backend using /etc/panologic/saver.conf defaults:
+./build/panosaver --ip 10.0.0.2
+
+# Force built-in saver with custom geometry for a 30-second test:
+./build/panosaver --ip 10.0.0.2 --backend builtin --geometry 1024x768 --duration 30
+```
+
+---
+
+## 9. LightDM Greeter (`lightdm-pano-greeter`)
+
+Pure C11 + `libX11` LightDM greeter (`src/lightdm-greeter/`) reusing `login_ui` so LightDM logins match `panordp` and `panovnc` without GTK, GLib, or `liblightdm-gobject` dependencies.
+
+- **IPC Protocol (`ldm_proto.{h,c}`):** Speaks LightDM's big-endian binary greeter IPC directly over `LIGHTDM_TO_SERVER_FD` / `LIGHTDM_FROM_SERVER_FD` or `LIGHTDM_GREETER_PIPE`. Handles `CONNECT` / `CONNECTED` / `CONNECTED_V2`, PAM `PROMPT_AUTHENTICATION` (`ECHO_ON`, `ECHO_OFF`, `ERROR_MSG`, `TEXT_INFO`), `CONTINUE_AUTHENTICATION`, `CANCEL_AUTHENTICATION`, `END_AUTHENTICATION`, `START_SESSION`, and `SESSION_RESULT`.
+- **Session Selector (`sessions.{h,c}`):** Scans `/usr/share/xsessions` (or `--sessions-dir <path>`) for `.desktop` entries and displays a clickable `Session: <name>` pill in the lower-right corner of the login card (also cycles with `F2`).
+- **Configuration & Integration:** Reads `/etc/lightdm/lightdm-pano-greeter.conf` (or `--config <path>`) with `gravity`, `margin`, `background`, `no_hostname`, and `default_session`. Ships `etc/lightdm-pano-greeter.desktop` for LightDM greeter registration.
+- **Testing Flags:** `--test-mode` (run without a LightDM daemon), `--dump-png <path>` (headless preview render when built with `libpng`), `--geometry <WxH>`, and `--duration <sec>`.
+
+---
+
+## 10. References
 
 - [`PROTOCOL_NOTES.md`](PROTOCOL_NOTES.md) — verified G1/G2 TNP register maps, I2C controllers, G1 ISP1760 EP4 format, G1 WM8750BL/EP3 audio protocol, and current G2 DVI/USB findings.
 - [`../etc/discovery.conf.example`](../etc/discovery.conf.example) — sample `panod` daemon configuration.
-- [`../etc/devices.conf.example`](../etc/devices.conf.example) — sample per-MAC and `[default]` dispatch table.
+- [`../etc/devices.conf.example`](../etc/devices.conf.example) — sample per-MAC and `[default]` dispatch table (includes a commented `panochooser` example).
+- [`../etc/chooser.conf.example`](../etc/chooser.conf.example) — sample `panochooser` session menu configuration.
+- [`../etc/saver.conf.example`](../etc/saver.conf.example) — sample default `panosaver` configuration.
+- [`../etc/lightdm-pano-greeter.conf.example`](../etc/lightdm-pano-greeter.conf.example) — sample `lightdm-pano-greeter` configuration.
+- [`../etc/lightdm-pano-greeter.desktop`](../etc/lightdm-pano-greeter.desktop) — LightDM greeter `.desktop` entry.

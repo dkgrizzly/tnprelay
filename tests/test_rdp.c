@@ -285,6 +285,16 @@ static void test_login_ui(void) {
     assert(!login_parse_margin("10,20,30", &mx, &my));
     assert(!login_parse_margin("abc", &mx, &my));
 
+    uint32_t sec = 0u;
+    assert(ui_parse_duration_sec("30", &sec) && sec == 30u);
+    assert(ui_parse_duration_sec("45s", &sec) && sec == 45u);
+    assert(ui_parse_duration_sec("2m", &sec) && sec == 120u);
+    assert(ui_parse_duration_sec("5M", &sec) && sec == 300u);
+    assert(ui_parse_duration_sec("0", &sec) && sec == 0u);
+    assert(!ui_parse_duration_sec("-1s", &sec));
+    assert(!ui_parse_duration_sec("10h", &sec));
+    assert(!ui_parse_duration_sec("abc", &sec));
+
     /* DOMAIN\user splitting */
     char dom[64], usr[64];
     login_ui_split_user("CORP\\alice", dom, sizeof(dom), usr, sizeof(usr));

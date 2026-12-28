@@ -1,0 +1,31 @@
+# Pano Logic session chooser configuration
+# Default path: /etc/panologic/chooser.conf
+#
+# Placeholders expanded directly via execv() (no shell):
+#   %i  Pano IPv4 address     %B  Board name
+#   %m  MAC (aa:bb:cc:...)    %r  FPGA revision
+#   %M  MAC (AABBCC...)       %s  Serial number
+#   %b  Board ID              %g  Geometry (WxH)
+#   %%  Literal '%'
+
+[chooser]
+title = Select Session
+gravity = c
+margin = 32,32
+# background = /etc/panologic/bg.jpg
+no_title = false
+saver_after = 5m
+blank_after = 15m
+# saver_command = /usr/local/bin/panosaver --ip %i --geometry %g --backend auto
+
+# [Office RDP]
+# description = Windows / xrdp desktop
+# command = /usr/local/bin/panordp --ip %i --mac %m --geometry %g --host 10.0.0.11 --login-timeout 2m
+
+# [Lab VNC]
+# description = TigerVNC workstation
+# command = /usr/local/bin/panovnc --ip %i --mac %m --host 10.0.0.10 --port 5900 --login-timeout 2m
+
+# [Local X11]
+# description = Direct Xorg xterm session
+# command = /usr/local/bin/Xpano --ip %i --mac %m --exec /usr/bin/xterm

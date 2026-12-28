@@ -2,20 +2,25 @@
 #define TNP_LOGIN_UI_H
 
 #include "tnp/input_ipc.h"
+#include "tnp/ui_gfx.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct {
-    bool shift_l;
-    bool shift_r;
-    bool ctrl_l;
-    bool ctrl_r;
-    bool caps_lock;
-    bool num_lock;
-    bool scroll_lock;
-} login_kbd_state_t;
+typedef ui_kbd_state_t login_kbd_state_t;
+typedef ui_gravity_t   login_gravity_t;
+typedef ui_rect_t      login_rect_t;
+
+#define LOGIN_GRAV_C  UI_GRAV_C
+#define LOGIN_GRAV_NW UI_GRAV_NW
+#define LOGIN_GRAV_N  UI_GRAV_N
+#define LOGIN_GRAV_NE UI_GRAV_NE
+#define LOGIN_GRAV_E  UI_GRAV_E
+#define LOGIN_GRAV_SE UI_GRAV_SE
+#define LOGIN_GRAV_S  UI_GRAV_S
+#define LOGIN_GRAV_SW UI_GRAV_SW
+#define LOGIN_GRAV_W  UI_GRAV_W
 
 typedef enum {
     LOGIN_FOCUS_USER   = 0,
@@ -29,55 +34,36 @@ typedef enum {
     LOGIN_ACT_SUBMIT = 2,
 } login_action_t;
 
-typedef enum {
-    LOGIN_GRAV_C  = 0,
-    LOGIN_GRAV_NW = 1,
-    LOGIN_GRAV_N  = 2,
-    LOGIN_GRAV_NE = 3,
-    LOGIN_GRAV_E  = 4,
-    LOGIN_GRAV_SE = 5,
-    LOGIN_GRAV_S  = 6,
-    LOGIN_GRAV_SW = 7,
-    LOGIN_GRAV_W  = 8,
-} login_gravity_t;
-
 typedef struct {
-    int x;
-    int y;
-    int w;
-    int h;
-} login_rect_t;
+    uint16_t          disp_w;
+    uint16_t          disp_h;
 
-typedef struct {
-    uint16_t        disp_w;
-    uint16_t        disp_h;
+    char              host_label[128];
+    char              username[128]; /* accepts DOMAIN\user */
+    char              password[128];
+    char              status[160];
+    bool              status_is_error;
 
-    char            host_label[128];
-    char            username[128]; /* accepts DOMAIN\user */
-    char            password[128];
-    char            status[160];
-    bool            status_is_error;
+    login_gravity_t   gravity;
+    int               margin_x;
+    int               margin_y;
+    bool              show_hostname;
+    bool              show_username;
 
-    login_gravity_t gravity;
-    int             margin_x;
-    int             margin_y;
-    bool            show_hostname;
-    bool            show_username;
+    login_focus_t     focus;
+    bool              hover_btn;
+    bool              btn_pressed;
+    bool              dirty;
 
-    login_focus_t   focus;
-    bool            hover_btn;
-    bool            btn_pressed;
-    bool            dirty;
+    int               cursor_x;
+    int               cursor_y;
 
-    int             cursor_x;
-    int             cursor_y;
-
-    login_rect_t    card;
-    login_rect_t    user_box;
-    login_rect_t    pass_box;
-    int             btn_cx;
-    int             btn_cy;
-    int             btn_r;
+    login_rect_t      card;
+    login_rect_t      user_box;
+    login_rect_t      pass_box;
+    int               btn_cx;
+    int               btn_cy;
+    int               btn_r;
 
     uint32_t         *bg_fb; /* optional disp_w * disp_h XRGB8888 background */
     login_kbd_state_t kbd;
@@ -88,6 +74,9 @@ bool login_parse_gravity(const char *s, login_gravity_t *out);
 
 /* Parse margin string: "N" -> (N, N) or "X,Y" -> (X, Y) (non-negative ints). */
 bool login_parse_margin(const char *s, int *mx, int *my);
+
+/* Parse timeout string: "<n>", "<n>s", or "<n>m". */
+bool login_parse_duration_sec(const char *s, uint32_t *sec_out);
 
 /* Split "DOMAIN\\user" into domain + user; plain "user" yields domain="". */
 void login_ui_split_user(const char *raw, char *domain_out, size_t dcap,

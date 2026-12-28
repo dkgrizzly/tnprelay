@@ -58,6 +58,14 @@ autoconnect = false
 # autoconnect = true
 # command = /usr/local/bin/panordp --ip %i --mac %m --host 10.0.0.11 --port 3389 --user alice --passwd-file /etc/panologic/rdp.pw
 #
+# Session chooser (panochooser; launches panordp/panovnc/Xpano/panosaver;
+# supports --config, --entry, --geometry, --saver-after, --blank-after,
+# --menu-gravity, --menu-margin, --menu-background, --no-title):
+# [00:1c:02:11:22:35]
+# enabled = true
+# autoconnect = true
+# command = /usr/local/bin/panochooser --ip %i --mac %m --config /etc/panologic/chooser.conf
+#
 # Explicitly ignore a specific unit even when [default] is enabled:
 # [00:1c:02:aa:bb:cc]
 # enabled = false

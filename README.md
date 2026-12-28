@@ -1,6 +1,6 @@
 # tnprelay
 
-`tnprelay` is a C11 software suite for stock Pano Logic zero clients that use the TNP protocol. It contains a discovery daemon (`panod`), a diagnostic tool (`panotest`), and three relay agents: X11 (`Xpano`), VNC (`panovnc`), and RDP (`panordp`).
+`tnprelay` is a C11 software suite for stock Pano Logic zero clients that use the TNP protocol. It includes `panod`, `panotest`, `panochooser`, `panosaver`, `lightdm-pano-greeter`, and three relays: `Xpano`, `panovnc`, and `panordp`.
 
 For protocol details, supported features, and all command flags, see [`docs/FEATURES.md`](docs/FEATURES.md) and [`docs/PROTOCOL_NOTES.md`](docs/PROTOCOL_NOTES.md).
 
@@ -36,7 +36,8 @@ The `Makefile` detects these libraries with `pkg-config` and skips optional targ
 - `pano-audio` (PipeWire audio bridge): `libpipewire-0.3-dev` (runtime: `pipewire` and a session manager such as `wireplumber`)
 - `panovnc`: `zlib1g-dev`, `libjpeg-dev` (or `libjpeg62-turbo-dev`), `libssl-dev`
 - `panordp`: `freerdp3-dev`, `libwinpr3-dev`
-- Login background images (`panovnc` and `panordp`): `libpng-dev`, `libjpeg-dev`
+- `panosaver` and `lightdm-pano-greeter`: `libx11-dev` (optional runtime for `panosaver`: `xlock` or `xscreensaver`)
+- Background images (`panovnc`, `panordp`, `panochooser`, `lightdm-pano-greeter`): `libpng-dev`, `libjpeg-dev`
 
 ## Quick Start
 
@@ -80,6 +81,10 @@ You can start each relay directly with the IP address of a Pano G1 device:
   ```sh
   ./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --port 3389
   ```
+- Open the session chooser on a Pano G1 device:
+  ```sh
+  ./build/panochooser --ip 10.0.0.2 --config /etc/panologic/chooser.conf
+  ```
 
 ## Documentation
 
@@ -87,6 +92,9 @@ You can start each relay directly with the IP address of a Pano G1 device:
 - [`docs/PROTOCOL_NOTES.md`](docs/PROTOCOL_NOTES.md) — verified register maps and G1/G2 hardware notes.
 - [`etc/discovery.conf.example`](etc/discovery.conf.example) — example configuration for `panod`.
 - [`etc/devices.conf.example`](etc/devices.conf.example) — example device dispatch table for `panod`.
+- [`etc/chooser.conf.example`](etc/chooser.conf.example) — example session list and options for `panochooser`.
+- [`etc/saver.conf.example`](etc/saver.conf.example) — example default configuration for `panosaver`.
+- [`etc/lightdm-pano-greeter.conf.example`](etc/lightdm-pano-greeter.conf.example) — example configuration for `lightdm-pano-greeter`.
 
 ## License
 

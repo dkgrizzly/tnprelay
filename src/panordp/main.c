@@ -99,6 +99,7 @@ typedef struct {
     int         login_margin_y;
     const char *login_background;
     bool        no_hostname;
+    uint32_t    login_timeout_sec;
     int         reconnect_sec;
     int         duration_sec;
     uint64_t    max_frames;
@@ -227,6 +228,7 @@ static void usage(const char *prog) {
         "  --login-margin <N|X,Y> Login window edge margin in pixels (default: 32,32)\n"
         "  --login-background <f> Optional .png or .jpg background for login screen\n"
         "  --no-hostname          Suppress hostname / IP display in login window\n"
+        "  --login-timeout <n>    Exit login screen after <n>[s|m] of inactivity\n"
         "  --reconnect <sec>      Reconnect on RDP disconnect after N seconds (default: 0=exit)\n"
         "  --duration <sec>       Exit cleanly after N seconds (testing)\n"
         "  --max-frames <n>       Exit cleanly after N painted frames (testing)\n"
@@ -1751,12 +1753,14 @@ typedef struct {
     app_t         *app;
     login_ui_t    *ui;
     login_action_t action;
+    bool           got_input;
 } login_cb_ctx_t;
 
 static void on_login_usb_input(const pano_input_ev_t *ev, void *ctx) {
     login_cb_ctx_t *lc = (login_cb_ctx_t *)ctx;
     app_t *app = lc->app;
     login_ui_t *ui = lc->ui;
+    lc->got_input = true;
 
     bool leds_changed = false;
     uint8_t leds = 0u;
@@ -1836,9 +1840,20 @@ static bool run_login_ui(app_t *app, login_ui_t *ui) {
     }
 
     uint64_t start_ms = tnp_monotonic_ms();
+    uint64_t last_activity_ms = start_ms;
     while (!g_stop && !app->irq_exit) {
+        uint64_t now = tnp_monotonic_ms();
         if (app->opts.duration_sec > 0 &&
-            (tnp_monotonic_ms() - start_ms) >= (uint64_t)app->opts.duration_sec * 1000u) {
+            (now - start_ms) >= (uint64_t)app->opts.duration_sec * 1000u) {
+            return false;
+        }
+        if (app->opts.login_timeout_sec > 0u &&
+            (now - last_activity_ms) >= (uint64_t)app->opts.login_timeout_sec * 1000u) {
+            if (app->opts.verbose) {
+                fprintf(stderr, "panordp: login screen timed out after %u s of inactivity\n",
+                        (unsigned)app->opts.login_timeout_sec);
+            }
+            login_ui_zero_secrets(ui);
             return false;
         }
 
@@ -1851,11 +1866,14 @@ static bool run_login_ui(app_t *app, login_ui_t *ui) {
             return false;
         }
 
-        login_cb_ctx_t lc = { .app = app, .ui = ui, .action = LOGIN_ACT_NONE };
+        login_cb_ctx_t lc = { .app = app, .ui = ui, .action = LOGIN_ACT_NONE, .got_input = false };
         if (app->usb_active) {
             pthread_mutex_lock(&app->tnp_mu);
             (void)tnp_usb_poll_hid(&app->usb, on_login_usb_input, &lc, 200);
             pthread_mutex_unlock(&app->tnp_mu);
+        }
+        if (lc.got_input) {
+            last_activity_ms = tnp_monotonic_ms();
         }
 
         if (lc.action == LOGIN_ACT_REDRAW) {
@@ -2238,6 +2256,11 @@ int main(int argc, char **argv) {
             app.opts.login_background = argv[++i];
         } else if (strcmp(argv[i], "--no-hostname") == 0) {
             app.opts.no_hostname = true;
+        } else if (strcmp(argv[i], "--login-timeout") == 0 && i + 1 < argc) {
+            if (!ui_parse_duration_sec(argv[++i], &app.opts.login_timeout_sec)) {
+                fprintf(stderr, "panordp: invalid --login-timeout (use <n>, <n>s, or <n>m)\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--reconnect") == 0 && i + 1 < argc) {
             app.opts.reconnect_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {

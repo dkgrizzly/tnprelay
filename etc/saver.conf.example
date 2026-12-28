@@ -1,0 +1,20 @@
+# Default configuration for panosaver
+# Default path: /etc/panologic/saver.conf
+# Command-line flags override values set in this file.
+
+[saver]
+# Screensaver backend: auto | xlock | xscreensaver | builtin | cmd
+backend = auto
+
+# Optional mode name passed to xlock (-mode <name>)
+# mode = star
+
+# Custom command used when backend = cmd
+# saver_cmd = /usr/libexec/xscreensaver/starfish -root
+
+# Optional path to Xpano binary and forced display geometry
+# xpano_bin = /usr/local/bin/Xpano
+# geometry = 1024x768
+
+# Optional max runtime in seconds (0 = run until user input)
+# duration = 0

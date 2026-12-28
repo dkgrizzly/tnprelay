@@ -1,0 +1,8 @@
+# Configuration for lightdm-pano-greeter
+# Install to: /etc/lightdm/lightdm-pano-greeter.conf
+
+gravity = c
+margin = 32,32
+# background = /usr/share/backgrounds/pano.jpg
+no_hostname = false
+# default_session = xfce

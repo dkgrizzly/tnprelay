@@ -70,6 +70,8 @@ static int expand_placeholder(sbuf_t *b, char spec, const pano_unit_info_t *info
         return sbuf_append(b, tmp);
     case 's':
         return sbuf_append(b, (info->serial && info->serial[0]) ? info->serial : "unknown");
+    case 'g':
+        return sbuf_append(b, (info->geometry && info->geometry[0]) ? info->geometry : "");
     default:
         snprintf(errbuf, errcap, "unknown command placeholder '%%%c'", spec);
         return -1;
