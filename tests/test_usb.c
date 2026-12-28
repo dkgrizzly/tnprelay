@@ -136,10 +136,49 @@ static void test_hid_decoders(void) {
     assert(evs[1].type == PANO_EV_BUTTON && evs[1].code == 2 && evs[1].value == 1); /* Middle down */
 }
 
+static void test_general_usb_helpers(void) {
+    /* PTD dw3 status decoder */
+    uint8_t tog = 0u;
+    assert(tnp_usb_ptd_decode_status(0x02000040u, &tog) == TNP_USB_XFER_OK && tog == 1u);
+    assert(tnp_usb_ptd_decode_status(0x00000008u, &tog) == TNP_USB_XFER_OK && tog == 0u);
+    assert(tnp_usb_ptd_decode_status(0x40000000u, &tog) == TNP_USB_XFER_STALL);
+    assert(tnp_usb_ptd_decode_status(0x20000000u, &tog) == TNP_USB_XFER_BABBLE);
+    assert(tnp_usb_ptd_decode_status(0x10000000u, &tog) == TNP_USB_XFER_IOERR);
+    assert(tnp_usb_ptd_decode_status(0x80000000u, &tog) == TNP_USB_XFER_TIMEOUT);
+
+    /* Composite config descriptor: MSC Bulk-Only (interface 0) + HID Boot Kbd (interface 1) */
+    uint8_t cfg[] = {
+        /* Config desc (9) */
+        9, 0x02, 50, 0, 2, 1, 0, 0x80, 50,
+        /* Interface 0: Mass Storage (0x08/0x06/0x50) */
+        9, 0x04, 0, 0, 2, 0x08, 0x06, 0x50, 0,
+        /* EP 0x81 Bulk IN, MPS=512 */
+        7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,
+        /* EP 0x02 Bulk OUT, MPS=512 */
+        7, 0x05, 0x02, 0x02, 0x00, 0x02, 0,
+        /* Interface 1: HID Boot Keyboard (0x03/0x01/0x01) */
+        9, 0x04, 1, 0, 1, 0x03, 0x01, 0x01, 0,
+        /* EP 0x83 Interrupt IN, MPS=8, interval=10 */
+        7, 0x05, 0x83, 0x03, 0x08, 0x00, 10,
+    };
+    tnp_usb_ep_info_t eps[8];
+    bool is_boot = false;
+    size_t n = tnp_usb_parse_config_desc(cfg, sizeof(cfg), eps, 8u, &is_boot);
+    assert(n == 3u && is_boot);
+    assert(eps[0].ep_addr == 0x81u && (eps[0].bm_attr & 3u) == 2u && eps[0].max_packet == 512u && eps[0].iface_num == 0u);
+    assert(eps[1].ep_addr == 0x02u && (eps[1].bm_attr & 3u) == 2u && eps[1].max_packet == 512u && eps[1].iface_num == 0u);
+    assert(eps[2].ep_addr == 0x83u && (eps[2].bm_attr & 3u) == 3u && eps[2].max_packet == 8u && eps[2].interval == 10u && eps[2].iface_num == 1u);
+
+    /* Non-HID config descriptor */
+    size_t n_msc = tnp_usb_parse_config_desc(cfg, 9u + 9u + 7u + 7u, eps, 8u, &is_boot);
+    assert(n_msc == 2u && !is_boot);
+}
+
 int main(void) {
     test_ep4_codecs();
     test_ptd_builder();
     test_hid_decoders();
+    test_general_usb_helpers();
     printf("test_usb: PASS\n");
     return 0;
 }

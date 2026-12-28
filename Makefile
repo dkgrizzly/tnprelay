@@ -141,6 +141,8 @@ LDM_GREETER_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(LDM_GREETER_SRCS))
 PANORDP_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANORDP_LIB_SRCS))
 
 PANOSPICE_UTIL_OBJ := $(OBJDIR)/src/panospice/spice_util.o
+PANOSPICE_CHAN_OBJ := $(OBJDIR)/src/panospice/spice_usb_chan.o
+PANOSPICE_BRDG_OBJ := $(OBJDIR)/src/panospice/usb_bridge.o
 PANOSPICE_MAIN_OBJ := $(OBJDIR)/src/panospice/main.o
 
 LIBTNP_OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(LIBTNP_SRCS))
@@ -304,21 +306,29 @@ $(PANOSPICE_UTIL_OBJ): src/panospice/spice_util.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
+$(PANOSPICE_CHAN_OBJ): src/panospice/spice_usb_chan.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(SPICE_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(PANOSPICE_BRDG_OBJ): src/panospice/usb_bridge.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(SPICE_CFLAGS) -MMD -MP -c -o $@ $<
+
 $(PANOSPICE_MAIN_OBJ): src/panospice/main.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Wno-deprecated-declarations $(SPICE_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(PANOSPICE): $(PANOSPICE_MAIN_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LIBTNP)
+$(PANOSPICE): $(PANOSPICE_MAIN_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANOSPICE_CHAN_OBJ) $(PANOSPICE_BRDG_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOSPICE_MAIN_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LIBTNP) $(LDLIBS) $(SPICE_LIBS) $(LOGIN_IMG_LIBS) -lm
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PANOSPICE_MAIN_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANOSPICE_CHAN_OBJ) $(PANOSPICE_BRDG_OBJ) $(PANORDP_LIB_OBJS) $(LOGIN_UI_OBJ) $(UI_GFX_OBJ) $(LIBTNP) $(LDLIBS) $(SPICE_LIBS) $(LOGIN_IMG_LIBS) -lm
 
 $(TEST_SPICE_OBJ): tests/test_spice.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+	$(CC) $(CFLAGS) $(SPICE_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(TEST_SPICE): $(TEST_SPICE_OBJ) $(PANOSPICE_UTIL_OBJ)
+$(TEST_SPICE): $(TEST_SPICE_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANOSPICE_CHAN_OBJ) $(PANOSPICE_BRDG_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_SPICE_OBJ) $(PANOSPICE_UTIL_OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_SPICE_OBJ) $(PANOSPICE_UTIL_OBJ) $(PANOSPICE_CHAN_OBJ) $(PANOSPICE_BRDG_OBJ) $(LIBTNP) $(LDLIBS) $(SPICE_LIBS)
 
 $(PANOCHOOSER): $(PANOCHOOSER_OBJS) $(OBJDIR)/src/panod/argv.o $(UI_GFX_OBJ) $(LIBTNP)
 	@mkdir -p $(dir $@)

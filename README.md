@@ -8,7 +8,7 @@ For protocol details, supported features, and all command flags, see [`docs/FEAT
 
 | Variant | Board ID (`cfg[0x00]`) | FPGA | Support Status | Notes |
 | --- | --- | --- | --- | --- |
-| Pano G1 | `0x00050000` | `XC3S1600E` | **Full** | Video, cursor, USB HID, audio, `Xpano`, `panovnc`, `panordp`, and `panospice` work. |
+| Pano G1 | `0x00050000` | `XC3S1600E` | **Full** | Video, cursor, USB HID, audio, USB redirection, and all four relays work. |
 | Pano G1+ | `0x10010001` | `XC6SLX100` | Untested | No test unit is available. The code guards G1 hardware access to `0x00050000`. |
 | Pano G2 Rev B | `0x08010000` | `XC6SLX150` | Partial | Discovery, EP0 reads, EDID, and LEDs work. No DVI output or USB yet. |
 | Pano G2 Rev C | `0x08010002` | `XC6SLX100` | Untested | Same G2 family as Rev B. No test unit is available. |

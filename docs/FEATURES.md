@@ -16,7 +16,7 @@ This document describes the components, protocols, supported features, CLI flags
 | `pano-audio` | `src/panoaudio/` | Standalone PipeWire bridge daemon for G1 full-duplex audio (`AF_UNIX` `SOCK_SEQPACKET` IPC). |
 | `panovnc` | `src/panovnc/` | Clean-room C11 VNC (RFB 3.3/3.7/3.8) to TNP relay for G1. |
 | `panordp` | `src/panordp/` | FreeRDP 3 RDP to TNP relay for G1. |
-| `panospice` | `src/panospice/` | `spice-client-glib-2.0` SPICE to TNP relay for G1 (display, cursor, inputs, audio, login UI). |
+| `panospice` | `src/panospice/` | `spice-client-glib-2.0` + `libusbredirparser` SPICE to TNP relay for G1 (display, cursor, inputs, audio, USB redirection, login UI). |
 | `ui_gfx` | `include/tnp/ui_gfx.h`, `src/common/ui_gfx.c` | Shared XRGB8888 rendering, font, background loader, cursor, keyboard, and layout primitives. |
 | `login_ui` | `include/tnp/login_ui.h`, `src/common/login_ui.c` | Shared interactive on-screen login window for `panovnc`, `panordp`, `panospice`, and `lightdm-pano-greeter`. |
 | `panochooser` | `src/panochooser/` | On-screen session/host chooser for G1 with two-stage screensaver/blanking idle pipeline. |
@@ -33,7 +33,7 @@ This document describes the components, protocols, supported features, CLI flags
 - **Discovery (`discover.c`):** Stateless `DGRAM` broadcast and unicast probes returning board ID, FPGA revision, MAC, IP, and serial number.
 - **Peripherals (`led.c`, `edid.c`):** LED color/state control and I2C EDID 128-byte reader, validator, and preferred-timing parser.
 - **Video (`video.c`):** G1 LPDDR and ICS307 clock setup, timing generator presets, VDC 1.5 Endpoint 1 encoders (`fill_rect`, solid RLE, 2-color, 4-color, general RLE, `mem_blit`), and EP5 32×32 ARGB/2-color hardware cursor.
-- **G1 USB Host (`usb.c`):** Strictly guarded by `cfg[0x00] == TNP_BOARD_G1`. Initializes the NXP ISP1760 controller over EP4 (toggling `mem[0x00F0]` bit 0 only), recursively enumerates the 2-level G1 hub chain (internal hub → SMSC USB2513 Multi-TT hub), supports live hotplug scanning, and reads boot-protocol HID keyboards and mice (with HID LED sync for Num/Caps/Scroll Lock).
+- **G1 USB Host (`usb.c`):** Strictly guarded by `cfg[0x00] == TNP_BOARD_G1`. Initializes the NXP ISP1760 controller over EP4 (toggling `mem[0x00F0]` bit 0 only), recursively enumerates the 2-level G1 hub chain (internal hub → SMSC USB2513 Multi-TT hub), tracks general USB devices (`devs[]`, full config descriptors up to 1024 B, per-endpoint toggles), supports live hotplug scanning, Control/Bulk/Interrupt transfers (chunked payloads and `ISP_ATL_BULK_PAYLOAD`), raw INT PTD slots with shared read-to-clear `pending_int_donemap`, `tnp_usb_claim_raw()` / `tnp_usb_release_raw()` / `tnp_usb_reset_dev()`, and boot-protocol HID keyboards and mice (with HID LED sync for Num/Caps/Scroll Lock).
 - **G1 Audio (`audio.c`):** Strictly guarded by `cfg[0x00] == TNP_BOARD_G1`. Configures the Wolfson WM8750BL codec over I2C (`0x00340000`) and streams full-duplex signed 8-bit (`S8`) mono PCM over Endpoint 3 (`48000`, `44100`, `22050`, or `8000` Hz), with 1st-order error-feedback noise-shaped `S16_LE` → `S8` playback conversion and hardware FIFO tracking (`mem[0x4004]`).
 
 ### `panod` (`src/panod/`)
@@ -159,19 +159,29 @@ FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`
 
 ---
 
-## 6. SPICE Relay (`panospice`, Milestone 1)
+## 6. SPICE Relay (`panospice`)
 
-`libspice-client-glib-2.0` SPICE to TNP relay for stock Pano Logic G1 clients (`src/panospice/`). Rejects non-G1 boards (`cfg[0x00] != TNP_BOARD_G1`) before any hardware initialization. Reuses `src/panordp/{keymap,util,audio}.c` and the shared `login_ui` on a single GLib `GMainLoop`.
+`libspice-client-glib-2.0` SPICE to TNP relay for stock Pano Logic G1 clients (`src/panospice/`), with full G1 ISP1760 USB redirection via `libusbredirparser`. Rejects non-G1 boards (`cfg[0x00] != TNP_BOARD_G1`) before any hardware initialization. Reuses `src/panordp/{keymap,util,audio}.c` and the shared `login_ui` on a single GLib `GMainLoop`.
 
 - **Display & Resize:** Supports `SPICE_SURFACE_FMT_32_xRGB`, `32_ARGB`, `16_565`, and `16_555` (both positive and negative strides). Reads G1 EDID preferred mode (`--geometry` override, `1024×768` fallback), switches G1 preset timings when possible (centered letterbox fallback), and requests guest monitor resize over `vdagent` when `agent-connected` is true.
 - **Cursor & Input:** G1 EP5 32×32 ARGB hardware cursor (`--no-hw-cursor` to disable, cropped/hotspot-clamped) and G1 ISP1760 USB HID keyboard/mouse forwarding (`--no-usb`, `--view-only`, XT Set-1 `0x100|xt` scancodes, client and server mouse modes, scroll wheel buttons, bidirectional Lock LED sync).
 - **Audio (`Playback`, `Record`, PipeWire):** Native SPICE `Playback` and `Record` channels resampled and noise-shaped to G1 WM8750BL/EP3 (`S8` mono), with volume/mute synchronization. Flags: `--audio <auto|spice|pipewire|none>` (default `auto`), `--no-audio`, `--no-mic`, `--audio-rate <48000|44100|22050|8000>`, `--audio-socket <path>`, `--audio-bin <path>`.
+- **G1 USB Redirection (`spice_usb_chan.{h,c}`, `usb_bridge.{h,c}`):** Acquires the session `connection_id` via `spice_session_open_fd(session, -1)` and a `socketpair` probe on the first `SpiceUsbredirChannel`, then opens clean-room SPICE v2 `SPICE_CHANNEL_USBREDIR` connections (RSA-OAEP-SHA1 ticket auth, mini-header framing, `SET_ACK`/`ACK_SYNC`/`ACK`/`PING`/`PONG`) paired with `libusbredirparser` host instances bridged to `libtnp`'s G1 ISP1760 Control/Bulk/Interrupt API (up to 8 channels, with hotplug attach/detach).
+  - `--usb-mode <all|non-hid|inputs>` (default `all`): `all` redirects every eligible G1 USB device including boot keyboard/mouse once connected (keeping them local during `login_ui`, and automatically falling back to native SPICE Inputs if the server offers 0 or fewer `USBREDIR` channels); `non-hid` keeps boot keyboard/mouse on SPICE Inputs and redirects all other devices; `inputs` disables `USBREDIR`.
+  - `--usb-allow <VID:PID>` / `--usb-deny <VID:PID>` (repeatable, accepts `*` wildcard, case-insensitive hex): deny rules always win; when any allow rule is present, devices must match an allow rule.
+  - On disconnect or return to `login_ui`, all redirected devices are released via `tnp_usb_release_raw()` so local keyboard/mouse immediately resume.
+  - Isochronous transfers and USB 3 bulk streams are not supported on the G1 ISP1760 and return `usb_redir_inval`. TLS-only servers without a plaintext port fall back to SPICE Inputs for `USBREDIR`.
 - **TLS & Interactive Login GUI:** Supports `--port`, `--tls-port`, `--unix-path`, `--ca-file`, `--host-subject`, `--tls-insecure`, `--user`, `--passwd-file`, and `$PANO_SPICE_PASSWORD`. On `SPICE_CHANNEL_ERROR_AUTH`, automatically selects compact Password-only mode (ticket auth) or Username + Password mode (SASL), honoring `--login-gravity`, `--login-margin`, `--login-background`, `--no-hostname`, and `--login-timeout <n>[s|m]`.
-- **Milestone 2 Note:** CLI already accepts `--usb-mode <all|non-hid|inputs>`, `--usb-allow <VID:PID>`, and `--usb-deny <VID:PID>`; G1 ISP1760 `USBREDIR` channel bridging lands in Milestone 2.
 
 ```sh
-# Basic SPICE connection (EDID negotiation + USB HID + HW cursor + auto audio):
+# Basic SPICE connection (EDID negotiation + USB redirection + audio):
 ./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900
+
+# Redirect only non-HID devices, deny a specific VID:PID:
+./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900 --usb-mode non-hid --usb-deny 046d:c52b
+
+# Disable USB redirection (use native SPICE Inputs only):
+./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900 --usb-mode inputs
 
 # TLS with CA verification and password file:
 ./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --tls-port 5901 --ca-file ca.pem --passwd-file ~/.spice/pw
@@ -179,8 +189,16 @@ FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`
 # Interactive login prompt with timeout (returns 0 to panochooser on inactivity):
 ./build/panospice --ip 10.0.0.2 --host 10.0.0.12 --port 5900 --login-timeout 2m
 
+# Example headless QEMU SPICE server with audio and 2 USB redirection slots:
+qemu-system-x86_64 -display none -vga qxl \
+  -spice port=15931,addr=127.0.0.1,disable-ticketing=on \
+  -audiodev spice,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0 \
+  -device ich9-usb-ehci1,id=usb \
+  -chardev spicevmc,name=usbredir,id=ur1 -device usb-redir,chardev=ur1,id=ud1 \
+  -chardev spicevmc,name=usbredir,id=ur2 -device usb-redir,chardev=ur2,id=ud2
+
 # Offline smoke test (no Pano hardware):
-./build/panospice --no-hardware --host 127.0.0.1 --port 15930 --max-frames 2 --verbose
+./build/panospice --no-hardware --host 127.0.0.1 --port 15931 --max-frames 2 --verbose
 ```
 
 ---

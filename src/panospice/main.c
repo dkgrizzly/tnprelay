@@ -8,6 +8,7 @@
  */
 
 #include "spice_util.h"
+#include "usb_bridge.h"
 
 #include "../panordp/audio.h"
 #include "../panordp/keymap.h"
@@ -26,6 +27,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -187,6 +191,20 @@ typedef struct {
     SpicePlaybackChannel *pb_ch;
     SpiceRecordChannel  *rec_ch;
     int                  server_usbredir_count;
+
+    /* Milestone 2: G1 USB redirection bridge & connection_id probe */
+    usb_bridge_t         usb_bridge;
+    bool                 use_open_fd;
+    bool                 usb_conn_id_probed;
+    bool                 have_conn_id;
+    uint32_t             spice_conn_id;
+    int                  probe_fd;
+    uint8_t              probe_buf[20];
+    size_t               probe_len;
+    SpiceChannel        *probe_ch;
+    uint8_t              usbredir_ids[USB_BRIDGE_MAX_SLOTS];
+    size_t               usbredir_ids_count;
+    bool                 usbredir_connected[USB_BRIDGE_MAX_SLOTS];
 
     bool                 main_opened;
     bool                 need_login;
@@ -987,11 +1005,140 @@ static void on_channel_event(SpiceChannel *ch, SpiceChannelEvent ev, gpointer us
     }
 }
 
+static int tcp_dial(const char *host, uint16_t port, int timeout_ms) {
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(host, pstr, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) break;
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            if (poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 3000) > 0) {
+                int soerr = 0;
+                socklen_t slen = sizeof(soerr);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) {
+                    break;
+                }
+            }
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+static void connect_pending_usbredir(app_t *app) {
+    if (!app->have_conn_id || app->opts.usb_mode == SPICE_USB_MODE_INPUTS) return;
+    if (app->opts.tls_port > 0u && !app->opts.port_explicit) return;
+    for (size_t i = 0u; i < app->usbredir_ids_count; i++) {
+        if (app->usbredir_connected[i]) continue;
+        app->usbredir_connected[i] = true;
+        uint8_t cid = app->usbredir_ids[i];
+        int rc = usb_bridge_add_channel(&app->usb_bridge,
+                                        app->target_host, app->target_port,
+                                        false, app->opts.ca_file, app->opts.tls_insecure,
+                                        app->spice_conn_id, cid,
+                                        app->cred_pass, 3000);
+        if (app->opts.verbose) {
+            fprintf(stderr, "panospice: USBREDIR#%u bridge %s (conn_id=0x%08x)\n",
+                    (unsigned)cid, rc == 0 ? "connected" : "failed",
+                    (unsigned)app->spice_conn_id);
+        }
+    }
+}
+
+static void poll_usbredir_probe(app_t *app) {
+    if (app->probe_fd < 0) return;
+    while (app->probe_len < 20u) {
+        ssize_t n = recv(app->probe_fd, app->probe_buf + app->probe_len,
+                         20u - app->probe_len, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+            close(app->probe_fd);
+            app->probe_fd = -1;
+            return;
+        }
+        if (n == 0) {
+            close(app->probe_fd);
+            app->probe_fd = -1;
+            return;
+        }
+        app->probe_len += (size_t)n;
+    }
+    const uint8_t *b = app->probe_buf;
+    uint32_t magic = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+                     ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    uint32_t cid = (uint32_t)b[16] | ((uint32_t)b[17] << 8) |
+                   ((uint32_t)b[18] << 16) | ((uint32_t)b[19] << 24);
+    close(app->probe_fd);
+    app->probe_fd = -1;
+    if (app->probe_ch) {
+        spice_channel_disconnect(app->probe_ch, SPICE_CHANNEL_CLOSED);
+        app->probe_ch = NULL;
+    }
+    if (magic == SPICE_LINK_MAGIC_VAL && cid != 0u) {
+        app->spice_conn_id = cid;
+        app->have_conn_id = true;
+        if (app->opts.verbose) {
+            fprintf(stderr, "panospice: acquired SPICE connection_id=0x%08x\n", (unsigned)cid);
+        }
+        connect_pending_usbredir(app);
+    }
+}
+
+static void on_channel_open_fd(SpiceChannel *ch, int with_tls, gpointer user_data) {
+    app_t *app = (app_t *)user_data;
+    if (SPICE_IS_USBREDIR_CHANNEL(ch)) {
+        if (!app->usb_conn_id_probed) {
+            app->usb_conn_id_probed = true;
+            if (with_tls) {
+                if (app->opts.verbose) {
+                    fprintf(stderr, "panospice: TLS-only USBREDIR requires plaintext port; falling back to SPICE Inputs\n");
+                }
+                return;
+            }
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+                int fl = fcntl(sv[1], F_GETFL, 0);
+                if (fl >= 0) (void)fcntl(sv[1], F_SETFL, fl | O_NONBLOCK);
+                app->probe_fd = sv[1];
+                app->probe_len = 0u;
+                app->probe_ch = ch;
+                (void)spice_channel_open_fd(ch, sv[0]);
+            }
+        }
+        return;
+    }
+
+    uint16_t port = with_tls ? app->opts.tls_port : app->target_port;
+    int fd = tcp_dial(app->target_host, port, 3000);
+    if (fd >= 0) {
+        (void)spice_channel_open_fd(ch, fd);
+    }
+}
+
 static void on_channel_new(SpiceSession *session, SpiceChannel *ch, gpointer user_data) {
     (void)session;
     app_t *app = (app_t *)user_data;
     gint type = 0, id = 0;
     g_object_get(ch, "channel-type", &type, "channel-id", &id, NULL);
+
+    if (app->use_open_fd) {
+        g_signal_connect(ch, "open-fd", G_CALLBACK(on_channel_open_fd), app);
+    }
 
     if (SPICE_IS_MAIN_CHANNEL(ch)) {
         app->main_ch = SPICE_MAIN_CHANNEL(ch);
@@ -1043,6 +1190,15 @@ static void on_channel_new(SpiceSession *session, SpiceChannel *ch, gpointer use
         if (app->opts.verbose) {
             fprintf(stderr, "panospice: server advertised USBREDIR#%d (total=%d)\n",
                     id, app->server_usbredir_count);
+        }
+        if (app->use_open_fd && app->usbredir_ids_count < USB_BRIDGE_MAX_SLOTS) {
+            app->usbredir_ids[app->usbredir_ids_count++] = (uint8_t)id;
+            if (!app->usb_conn_id_probed) {
+                /* Trigger open-fd on first USBREDIR channel to capture connection_id */
+                spice_channel_connect(ch);
+            } else if (app->have_conn_id) {
+                connect_pending_usbredir(app);
+            }
         }
     }
 }
@@ -1133,8 +1289,14 @@ static gboolean on_tick(gpointer user_data) {
     if (app->tnp_open) {
         (void)tnp_session_poll(&app->tnp, 0);
     }
+    if (app->probe_fd >= 0) {
+        poll_usbredir_probe(app);
+    }
     if (app->usb_active) {
         (void)tnp_usb_poll_hid(&app->usb, on_usb_input, app, 100);
+    }
+    if (usb_bridge_has_channels(&app->usb_bridge)) {
+        usb_bridge_poll(&app->usb_bridge);
     }
     if (app->audio_pw_started) {
         poll_pipewire_ipc(app);
@@ -1270,6 +1432,20 @@ static int run_spice_once(app_t *app) {
     app->pb_ch = NULL;
     app->rec_ch = NULL;
     app->server_usbredir_count = 0;
+    app->usb_conn_id_probed = false;
+    app->have_conn_id = false;
+    app->spice_conn_id = 0u;
+    app->probe_fd = -1;
+    app->probe_len = 0u;
+    app->probe_ch = NULL;
+    app->usbredir_ids_count = 0u;
+    memset(app->usbredir_connected, 0, sizeof(app->usbredir_connected));
+    app->use_open_fd = (app->opts.usb_mode != SPICE_USB_MODE_INPUTS &&
+                        !app->opts.unix_path &&
+                        app->target_port > 0u &&
+                        !(app->opts.tls_port > 0u && !app->opts.port_explicit));
+    usb_bridge_init(&app->usb_bridge, app->usb_active ? &app->usb : NULL,
+                    app->opts.usb_mode, &app->opts.usb_filter, app->opts.verbose);
     app->main_opened = false;
     app->need_login = false;
     app->conn_error = false;
@@ -1345,8 +1521,10 @@ static int run_spice_once(app_t *app) {
     app->start_ms = mono_ms();
     app->tick_id = g_timeout_add(8, on_tick, app);
 
-    if (!spice_session_connect(session)) {
-        fprintf(stderr, "panospice: spice_session_connect() failed\n");
+    gboolean ok = app->use_open_fd ? spice_session_open_fd(session, -1)
+                                   : spice_session_connect(session);
+    if (!ok) {
+        fprintf(stderr, "panospice: spice session connect failed\n");
         if (app->tick_id != 0u) { g_source_remove(app->tick_id); app->tick_id = 0u; }
         g_main_loop_unref(app->loop);
         app->loop = NULL;
@@ -1358,6 +1536,9 @@ static int run_spice_once(app_t *app) {
     g_main_loop_run(app->loop);
 
     if (app->tick_id != 0u) { g_source_remove(app->tick_id); app->tick_id = 0u; }
+    if (app->probe_fd >= 0) { close(app->probe_fd); app->probe_fd = -1; }
+    app->probe_ch = NULL;
+    usb_bridge_close(&app->usb_bridge);
     spice_session_disconnect(session);
     g_main_loop_unref(app->loop);
     app->loop = NULL;
@@ -1472,6 +1653,7 @@ int main(int argc, char **argv) {
     app.audio_listen_fd = -1;
     app.audio_client_fd = -1;
     app.audio_pid = -1;
+    app.probe_fd = -1;
     app.opts.pano_ip = getenv("PANO_IP");
     const char *env_port = getenv("PANO_TNP_PORT");
     app.opts.tnp_port = (env_port && *env_port) ? (uint16_t)atoi(env_port) : TNP_STREAM_PORT;

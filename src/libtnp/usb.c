@@ -153,6 +153,70 @@ void tnp_isp_build_ptd(const tnp_isp_ptd_cfg_t *cfg, uint32_t dw[8]) {
     dw[7] = 0u;
 }
 
+tnp_usb_xfer_status_t tnp_usb_ptd_decode_status(uint32_t dw3, uint8_t *next_toggle_out) {
+    if (next_toggle_out) {
+        *next_toggle_out = (uint8_t)((dw3 >> 25) & 1u);
+    }
+    if (dw3 & (1u << 29)) {
+        return TNP_USB_XFER_BABBLE;
+    }
+    if (dw3 & (1u << 28)) {
+        return TNP_USB_XFER_IOERR;
+    }
+    if (dw3 & (1u << 30)) {
+        return TNP_USB_XFER_STALL;
+    }
+    if (dw3 & (1u << 31)) {
+        return TNP_USB_XFER_TIMEOUT;
+    }
+    return TNP_USB_XFER_OK;
+}
+
+size_t tnp_usb_parse_config_desc(const uint8_t *cfg, size_t cfg_len,
+                                 tnp_usb_ep_info_t *eps, size_t max_eps,
+                                 bool *is_boot_hid_out) {
+    size_t count = 0u;
+    bool boot_hid = false;
+    uint8_t cur_iface = 0u;
+    uint8_t cur_alt = 0u;
+
+    for (size_t off = 0u; cfg && off + 2u <= cfg_len;) {
+        uint8_t dlen = cfg[off];
+        uint8_t dtype = cfg[off + 1u];
+        if (dlen < 2u || off + dlen > cfg_len) {
+            break;
+        }
+        if (dtype == USB_DESC_INTERFACE && dlen >= 9u) {
+            cur_iface = cfg[off + 2u];
+            cur_alt = cfg[off + 3u];
+            uint8_t cls = cfg[off + 5u];
+            uint8_t sub = cfg[off + 6u];
+            uint8_t pro = cfg[off + 7u];
+            if (cls == 3u && sub == 1u && (pro == 1u || pro == 2u)) {
+                boot_hid = true;
+            }
+        } else if (dtype == USB_DESC_ENDPOINT && dlen >= 7u) {
+            if (eps && count < max_eps) {
+                uint16_t mps = (uint16_t)cfg[off + 4u] | ((uint16_t)cfg[off + 5u] << 8);
+                eps[count++] = (tnp_usb_ep_info_t){
+                    .ep_addr     = cfg[off + 2u],
+                    .bm_attr     = cfg[off + 3u],
+                    .max_packet  = (uint16_t)(mps & 0x07FFu),
+                    .interval    = cfg[off + 6u],
+                    .iface_num   = cur_iface,
+                    .alt_setting = cur_alt,
+                    .toggle      = 0u,
+                };
+            }
+        }
+        off += dlen;
+    }
+    if (is_boot_hid_out) {
+        *is_boot_hid_out = boot_hid;
+    }
+    return count;
+}
+
 /* --- HID Usage Page 0x07 -> Linux evdev keycode table --- */
 
 static const uint8_t HID_TO_EVDEV[104] = {
@@ -429,23 +493,28 @@ static int isp_read32(tnp_usb_t *u, uint32_t byte_addr, uint32_t *val, int timeo
 
 static int isp_write_payload(tnp_usb_t *u, uint32_t byte_addr, const uint8_t *data,
                              size_t len, int timeout_ms) {
-    if (len == 0u) {
-        return 0;
+    size_t off = 0u;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 256u) {
+            chunk = 256u;
+        }
+        size_t nwords = (chunk + 3u) / 4u;
+        uint32_t words[64];
+        for (size_t i = 0u; i < nwords; i++) {
+            size_t o = off + i * 4u;
+            uint32_t b0 = (o + 0u < len) ? data[o + 0u] : 0u;
+            uint32_t b1 = (o + 1u < len) ? data[o + 1u] : 0u;
+            uint32_t b2 = (o + 2u < len) ? data[o + 2u] : 0u;
+            uint32_t b3 = (o + 3u < len) ? data[o + 3u] : 0u;
+            words[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        if (isp_write_words(u, byte_addr + (uint32_t)off, words, nwords, timeout_ms) < 0) {
+            return -1;
+        }
+        off += chunk;
     }
-    size_t nwords = (len + 3u) / 4u;
-    uint32_t words[64];
-    if (nwords > 64u) {
-        return -1;
-    }
-    for (size_t i = 0; i < nwords; i++) {
-        size_t o = i * 4u;
-        uint32_t b0 = (o + 0u < len) ? data[o + 0u] : 0u;
-        uint32_t b1 = (o + 1u < len) ? data[o + 1u] : 0u;
-        uint32_t b2 = (o + 2u < len) ? data[o + 2u] : 0u;
-        uint32_t b3 = (o + 3u < len) ? data[o + 3u] : 0u;
-        words[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-    }
-    return isp_write_words(u, byte_addr, words, nwords, timeout_ms);
+    return 0;
 }
 
 static int isp_read_payload(tnp_usb_t *u, uint32_t byte_addr, uint8_t *data,
@@ -471,12 +540,13 @@ static int isp_read_payload(tnp_usb_t *u, uint32_t byte_addr, uint8_t *data,
 
 /* --- ATL synchronous transfer helper --- */
 
-static int isp_atl_xfer(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
-                        const uint8_t *tx, uint8_t *rx, size_t len,
-                        size_t *xfer_out, int timeout_ms) {
+static tnp_usb_xfer_status_t isp_atl_xfer_ex(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
+                                             const uint8_t *tx, uint8_t *rx, size_t len,
+                                             size_t *xfer_out, uint8_t *next_toggle_out,
+                                             int timeout_ms) {
     if (len > 0u && tx && cfg->token != ISP_TOKEN_IN) {
         if (isp_write_payload(u, cfg->payload_addr, tx, len, timeout_ms) < 0) {
-            return -1;
+            return TNP_USB_XFER_IOERR;
         }
     }
 
@@ -484,21 +554,21 @@ static int isp_atl_xfer(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
     tnp_isp_build_ptd(cfg, dw);
     /* Write dw[7]..dw[1] first, then dw[0] (with V=1) last to trigger execution */
     if (isp_write_words(u, ISP_ATL_PTD_BASE + 4u, dw + 1, 7u, timeout_ms) < 0) {
-        return -1;
+        return TNP_USB_XFER_IOERR;
     }
     if (isp_write32(u, ISP_ATL_PTD_BASE, dw[0], timeout_ms) < 0) {
-        return -1;
+        return TNP_USB_XFER_IOERR;
     }
     if (isp_write32(u, ISP_REG_ATL_PTD_LAST, 0x80000000u, timeout_ms) < 0) {
-        return -1;
+        return TNP_USB_XFER_IOERR;
     }
     if (isp_write32(u, ISP_REG_BUFFER_STATUS,
                     (u->int_skipmap != 0xFFFFFFFFu) ? 0x00000003u : 0x00000001u,
                     timeout_ms) < 0) {
-        return -1;
+        return TNP_USB_XFER_IOERR;
     }
     if (isp_write32(u, ISP_REG_ATL_PTD_SKIPMAP, 0xFFFFFFFEu, timeout_ms) < 0) {
-        return -1;
+        return TNP_USB_XFER_IOERR;
     }
 
     uint64_t deadline = tnp_monotonic_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 500);
@@ -506,7 +576,7 @@ static int isp_atl_xfer(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
     while (tnp_monotonic_ms() < deadline) {
         uint32_t dm = 0;
         if (isp_read32(u, ISP_REG_ATL_PTD_DONEMAP, &dm, 200) < 0) {
-            return -1;
+            return TNP_USB_XFER_IOERR;
         }
         if (dm & 1u) {
             done = true;
@@ -518,17 +588,17 @@ static int isp_atl_xfer(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
     (void)isp_write32(u, ISP_REG_ATL_PTD_SKIPMAP, 0xFFFFFFFFu, timeout_ms);
     if (!done) {
         errno = ETIMEDOUT;
-        return -1;
+        return TNP_USB_XFER_TIMEOUT;
     }
 
     uint32_t dw3 = 0;
     if (isp_read32(u, ISP_ATL_PTD_BASE + 12u, &dw3, timeout_ms) < 0) {
-        return -1;
+        return TNP_USB_XFER_IOERR;
     }
-    /* Check Active(31), Halt(30), Babble(29), XactErr(28) */
-    if (dw3 & 0x70000000u) {
-        errno = EIO;
-        return -1;
+    tnp_usb_xfer_status_t st = tnp_usb_ptd_decode_status(dw3, next_toggle_out);
+    if (st != TNP_USB_XFER_OK) {
+        errno = (st == TNP_USB_XFER_TIMEOUT) ? ETIMEDOUT : EIO;
+        return st;
     }
 
     size_t got = (cfg->speed != TNP_USB_SPEED_HS) ? (size_t)(dw3 & 0x7FFu) : (size_t)(dw3 & 0x7FFFu);
@@ -537,13 +607,21 @@ static int isp_atl_xfer(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
     }
     if (got > 0u && rx && cfg->token == ISP_TOKEN_IN) {
         if (isp_read_payload(u, cfg->payload_addr, rx, got, timeout_ms) < 0) {
-            return -1;
+            return TNP_USB_XFER_IOERR;
         }
     }
     if (xfer_out) {
         *xfer_out = got;
     }
-    return 0;
+    return TNP_USB_XFER_OK;
+}
+
+static int isp_atl_xfer(tnp_usb_t *u, const tnp_isp_ptd_cfg_t *cfg,
+                        const uint8_t *tx, uint8_t *rx, size_t len,
+                        size_t *xfer_out, int timeout_ms) {
+    return (isp_atl_xfer_ex(u, cfg, tx, rx, len, xfer_out, NULL, timeout_ms) == TNP_USB_XFER_OK)
+               ? 0
+               : -1;
 }
 
 static int usb_ctrl_xfer(tnp_usb_t *u, uint8_t dev_addr, tnp_usb_speed_t speed,
@@ -693,6 +771,16 @@ static bool disable_port_subtree_inner(tnp_usb_t *u, uint8_t hub_idx, uint8_t po
             u->slots[i].hub_port == port) {
             u->slots[i].active = false;
             u->int_skipmap |= (1u << i);
+            u->pending_int_donemap &= ~(1u << i);
+            changed = true;
+        }
+    }
+    for (size_t d = 0; d < TNP_USB_MAX_DEVS; d++) {
+        if (u->devs[d].active &&
+            u->devs[d].hub_idx == hub_idx &&
+            u->devs[d].hub_port == port) {
+            u->devs[d].active = false;
+            u->devs[d].claimed_raw = false;
             changed = true;
         }
     }
@@ -727,6 +815,131 @@ static int alloc_hub_slot(tnp_usb_t *u) {
         }
     }
     return -1;
+}
+
+static int alloc_dev_slot(tnp_usb_t *u) {
+    for (size_t i = 0; i < TNP_USB_MAX_DEVS; i++) {
+        if (!u->devs[i].active) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static tnp_usb_dev_t *find_dev_mut(tnp_usb_t *u, uint32_t dev_id) {
+    if (!u || dev_id == 0u) return NULL;
+    for (size_t i = 0; i < TNP_USB_MAX_DEVS; i++) {
+        if (u->devs[i].active && u->devs[i].id == dev_id) {
+            return &u->devs[i];
+        }
+    }
+    return NULL;
+}
+
+static int alloc_int_slot(tnp_usb_t *u);
+
+static int bind_boot_hid_slots(tnp_usb_t *u, tnp_usb_dev_t *dev, int timeout_ms) {
+    typedef struct {
+        tnp_hid_kind_t kind;
+        uint8_t iface_num;
+        uint8_t ep_num;
+        uint16_t ep_max;
+    } found_hid_t;
+    found_hid_t found[4];
+    size_t nfound = 0u;
+
+    tnp_hid_kind_t cur_kind = TNP_HID_NONE;
+    uint8_t cur_iface = 0u;
+    for (size_t off = 0u; off + 2u <= dev->cfg_desc_len;) {
+        uint8_t dlen = dev->cfg_desc[off];
+        uint8_t dtype = dev->cfg_desc[off + 1u];
+        if (dlen < 2u || off + dlen > dev->cfg_desc_len) break;
+        if (dtype == USB_DESC_INTERFACE && dlen >= 9u) {
+            uint8_t cls = dev->cfg_desc[off + 5u];
+            uint8_t sub = dev->cfg_desc[off + 6u];
+            uint8_t pro = dev->cfg_desc[off + 7u];
+            cur_iface = dev->cfg_desc[off + 2u];
+            if (cls == 3u && sub == 1u && pro == 1u) cur_kind = TNP_HID_KBD;
+            else if (cls == 3u && sub == 1u && pro == 2u) cur_kind = TNP_HID_MOUSE;
+            else cur_kind = TNP_HID_NONE;
+        } else if (dtype == USB_DESC_ENDPOINT && dlen >= 7u && cur_kind != TNP_HID_NONE) {
+            uint8_t ep_addr = dev->cfg_desc[off + 2u];
+            uint8_t bm_attr = dev->cfg_desc[off + 3u];
+            uint16_t ep_mps = (uint16_t)dev->cfg_desc[off + 4u] |
+                              ((uint16_t)dev->cfg_desc[off + 5u] << 8);
+            if ((ep_addr & 0x80u) && ((bm_attr & 3u) == 3u) && nfound < 4u) {
+                found[nfound++] = (found_hid_t){
+                    .kind      = cur_kind,
+                    .iface_num = cur_iface,
+                    .ep_num    = (uint8_t)(ep_addr & 0x0Fu),
+                    .ep_max    = (ep_mps > 0u && ep_mps <= 64u) ? ep_mps : 8u,
+                };
+                cur_kind = TNP_HID_NONE;
+            }
+        }
+        off += dlen;
+    }
+    if (nfound == 0u) return 0;
+
+    if (dev->cur_config == 0u) {
+        uint8_t cfg_val = (dev->cfg_desc_len >= 6u) ? dev->cfg_desc[5] : 1u;
+        if (usb_ctrl_xfer(u, dev->dev_addr, dev->speed, dev->tt_hub_addr, dev->tt_port,
+                          dev->ep0_max_packet, 0x00u, USB_REQ_SET_CONFIG, cfg_val, 0u,
+                          NULL, 0u, NULL, timeout_ms) < 0) {
+            return -1;
+        }
+        dev->cur_config = cfg_val;
+    }
+
+    for (size_t i = 0; i < nfound; i++) {
+        if (usb_ctrl_xfer(u, dev->dev_addr, dev->speed, dev->tt_hub_addr, dev->tt_port,
+                          dev->ep0_max_packet, 0x21u, HID_REQ_SET_PROTOCOL, 0u, found[i].iface_num,
+                          NULL, 0u, NULL, timeout_ms) < 0) {
+            usb_sleep_ms(5u);
+            (void)usb_ctrl_xfer(u, dev->dev_addr, dev->speed, dev->tt_hub_addr, dev->tt_port,
+                                dev->ep0_max_packet, 0x21u, HID_REQ_SET_PROTOCOL, 0u, found[i].iface_num,
+                                NULL, 0u, NULL, timeout_ms);
+        }
+        (void)usb_ctrl_xfer(u, dev->dev_addr, dev->speed, dev->tt_hub_addr, dev->tt_port,
+                            dev->ep0_max_packet, 0x21u, HID_REQ_SET_IDLE, 0u, found[i].iface_num,
+                            NULL, 0u, NULL, timeout_ms);
+    }
+
+    int added = 0;
+    for (size_t i = 0; i < nfound; i++) {
+        int slot_idx = alloc_int_slot(u);
+        if (slot_idx < 0) break;
+        tnp_usb_hid_slot_t *sl = &u->slots[slot_idx];
+        memset(sl, 0, sizeof(*sl));
+        sl->active         = true;
+        sl->is_raw         = false;
+        sl->dev_id         = dev->id;
+        sl->kind           = found[i].kind;
+        sl->hub_idx        = dev->hub_idx;
+        sl->hub_port       = dev->hub_port;
+        sl->tt_hub_addr    = dev->tt_hub_addr;
+        sl->tt_port        = dev->tt_port;
+        sl->dev_addr       = dev->dev_addr;
+        sl->iface_num      = found[i].iface_num;
+        sl->ep_num         = found[i].ep_num;
+        sl->toggle         = 0u;
+        sl->max_packet     = found[i].ep_max;
+        sl->ep0_max_packet = dev->ep0_max_packet;
+        sl->vid            = dev->vid;
+        sl->pid            = dev->pid;
+        sl->payload_addr   = (uint16_t)(ISP_INT_PAYLOAD_BASE + (uint32_t)slot_idx * ISP_INT_PAYLOAD_STRIDE);
+        sl->speed          = dev->speed;
+        if (program_int_slot(u, (size_t)slot_idx, timeout_ms) == 0) {
+            u->int_skipmap &= ~(1u << slot_idx);
+            added++;
+        } else {
+            sl->active = false;
+        }
+    }
+    if (added > 0) {
+        (void)update_int_maps(u, timeout_ms);
+    }
+    return added;
 }
 
 static int alloc_int_slot(tnp_usb_t *u) {
@@ -847,126 +1060,55 @@ static int enumerate_device_on_port(tnp_usb_t *u, uint8_t hub_idx, uint8_t port,
         return -1;
     }
     uint16_t total_len = (uint16_t)cfg_hdr[2] | ((uint16_t)cfg_hdr[3] << 8);
-    if (total_len > 255u) {
-        total_len = 255u;
+    if (total_len > TNP_USB_MAX_CFG_DESC) {
+        total_len = TNP_USB_MAX_CFG_DESC;
     }
-    uint8_t cfg_buf[256] = { 0 };
+    uint8_t cfg_buf[TNP_USB_MAX_CFG_DESC];
+    memset(cfg_buf, 0, sizeof(cfg_buf));
     if (usb_ctrl_xfer(u, addr, speed, tt_hub, tt_port, max_pkt,
                       0x80u, USB_REQ_GET_DESCRIPTOR, (USB_DESC_CONFIG << 8), 0u,
                       cfg_buf, total_len, &got, timeout_ms) < 0 || got < 9u) {
         return -1;
     }
 
-    uint8_t cfg_val = cfg_buf[5];
-    typedef struct {
-        tnp_hid_kind_t kind;
-        uint8_t iface_num;
-        uint8_t ep_num;
-        uint16_t ep_max;
-    } found_hid_t;
-    found_hid_t found[4];
-    size_t nfound = 0u;
-
-    tnp_hid_kind_t cur_kind = TNP_HID_NONE;
-    uint8_t cur_iface = 0u;
-    for (size_t off = 0u; off + 2u <= got;) {
-        uint8_t dlen = cfg_buf[off];
-        uint8_t dtype = cfg_buf[off + 1u];
-        if (dlen < 2u || off + dlen > got) {
-            break;
-        }
-        if (dtype == USB_DESC_INTERFACE && dlen >= 9u) {
-            uint8_t cls = cfg_buf[off + 5u];
-            uint8_t sub = cfg_buf[off + 6u];
-            uint8_t pro = cfg_buf[off + 7u];
-            cur_iface = cfg_buf[off + 2u];
-            if (cls == 3u && sub == 1u && pro == 1u) {
-                cur_kind = TNP_HID_KBD;
-            } else if (cls == 3u && sub == 1u && pro == 2u) {
-                cur_kind = TNP_HID_MOUSE;
-            } else {
-                cur_kind = TNP_HID_NONE;
-            }
-        } else if (dtype == USB_DESC_ENDPOINT && dlen >= 7u && cur_kind != TNP_HID_NONE) {
-            uint8_t ep_addr = cfg_buf[off + 2u];
-            uint8_t bm_attr = cfg_buf[off + 3u];
-            uint16_t ep_mps = (uint16_t)cfg_buf[off + 4u] | ((uint16_t)cfg_buf[off + 5u] << 8);
-            if ((ep_addr & 0x80u) && ((bm_attr & 3u) == 3u) && nfound < 4u) {
-                found[nfound++] = (found_hid_t){
-                    .kind      = cur_kind,
-                    .iface_num = cur_iface,
-                    .ep_num    = (uint8_t)(ep_addr & 0x0Fu),
-                    .ep_max    = (ep_mps > 0u && ep_mps <= 64u) ? ep_mps : 8u,
-                };
-                cur_kind = TNP_HID_NONE;
-            }
-        }
-        off += dlen;
-    }
-
-    if (nfound == 0u) {
+    int dev_idx = alloc_dev_slot(u);
+    if (dev_idx < 0) {
         return 0;
     }
+    tnp_usb_dev_t *dev = &u->devs[dev_idx];
+    memset(dev, 0, sizeof(*dev));
+    if (++u->next_dev_id == 0u) u->next_dev_id = 1u;
+    dev->active         = true;
+    dev->id             = u->next_dev_id;
+    dev->hub_idx        = hub_idx;
+    dev->hub_port       = port;
+    dev->tt_hub_addr    = tt_hub;
+    dev->tt_port        = tt_port;
+    dev->dev_addr       = addr;
+    dev->speed          = speed;
+    dev->ep0_max_packet = max_pkt;
+    dev->vid            = vid;
+    dev->pid            = pid;
+    dev->dev_class      = dev_desc[4];
+    dev->dev_subclass   = dev_desc[5];
+    dev->dev_proto      = dev_desc[6];
+    dev->bcd_device     = (uint16_t)dev_desc[12] | ((uint16_t)dev_desc[13] << 8);
+    dev->num_configs    = dev_desc[17];
+    dev->cur_config     = 0u;
+    memcpy(dev->dev_desc, dev_desc, 18u);
+    memcpy(dev->cfg_desc, cfg_buf, got);
+    dev->cfg_desc_len   = (uint16_t)got;
 
-    if (usb_ctrl_xfer(u, addr, speed, tt_hub, tt_port, max_pkt,
-                      0x00u, USB_REQ_SET_CONFIG, cfg_val, 0u,
-                      NULL, 0u, NULL, timeout_ms) < 0) {
-        return -1;
-    }
+    bool boot_hid = false;
+    dev->num_eps = (uint8_t)tnp_usb_parse_config_desc(dev->cfg_desc, dev->cfg_desc_len,
+                                                      dev->eps, TNP_USB_MAX_EPS, &boot_hid);
+    dev->is_boot_hid = boot_hid;
+    u->topology_seq++;
 
-    /* Phase A: put every HID interface into Boot Protocol and SET_IDLE(0)
-     * BEFORE clearing any int_skipmap bit or programming INT PTDs. */
-    for (size_t i = 0; i < nfound; i++) {
-        if (usb_ctrl_xfer(u, addr, speed, tt_hub, tt_port, max_pkt,
-                          0x21u, HID_REQ_SET_PROTOCOL, 0u, found[i].iface_num,
-                          NULL, 0u, NULL, timeout_ms) < 0) {
-            usb_sleep_ms(5u);
-            (void)usb_ctrl_xfer(u, addr, speed, tt_hub, tt_port, max_pkt,
-                                0x21u, HID_REQ_SET_PROTOCOL, 0u, found[i].iface_num,
-                                NULL, 0u, NULL, timeout_ms);
-        }
-        (void)usb_ctrl_xfer(u, addr, speed, tt_hub, tt_port, max_pkt,
-                            0x21u, HID_REQ_SET_IDLE, 0u, found[i].iface_num,
-                            NULL, 0u, NULL, timeout_ms);
+    if (boot_hid && !u->disable_auto_hid) {
+        (void)bind_boot_hid_slots(u, dev, timeout_ms);
     }
-
-    /* Phase B: allocate and program all INT slots, then enable them together. */
-    int added = 0;
-    for (size_t i = 0; i < nfound; i++) {
-        int slot_idx = alloc_int_slot(u);
-        if (slot_idx < 0) {
-            break;
-        }
-        tnp_usb_hid_slot_t *sl = &u->slots[slot_idx];
-        memset(sl, 0, sizeof(*sl));
-        sl->active         = true;
-        sl->kind           = found[i].kind;
-        sl->hub_idx        = hub_idx;
-        sl->hub_port       = port;
-        sl->tt_hub_addr    = tt_hub;
-        sl->tt_port        = tt_port;
-        sl->dev_addr       = addr;
-        sl->iface_num      = found[i].iface_num;
-        sl->ep_num         = found[i].ep_num;
-        sl->toggle         = 0u;
-        sl->max_packet     = found[i].ep_max;
-        sl->ep0_max_packet = max_pkt;
-        sl->vid            = vid;
-        sl->pid            = pid;
-        sl->payload_addr   = (uint16_t)(ISP_INT_PAYLOAD_BASE + (uint32_t)slot_idx * ISP_INT_PAYLOAD_STRIDE);
-        sl->speed          = speed;
-        if (program_int_slot(u, (size_t)slot_idx, timeout_ms) == 0) {
-            u->int_skipmap &= ~(1u << slot_idx);
-            added++;
-        } else {
-            sl->active = false;
-        }
-    }
-    if (added > 0) {
-        (void)update_int_maps(u, timeout_ms);
-        u->topology_seq++;
-    }
-    return added;
+    return 1;
 }
 
 static int scan_single_hub(tnp_usb_t *u, uint8_t hub_idx, int timeout_ms) {
@@ -1237,7 +1379,7 @@ int tnp_usb_poll_hid(tnp_usb_t *u, tnp_usb_input_cb_t cb, void *ctx, int timeout
 
     bool any_active = false;
     for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
-        if (u->slots[i].active) {
+        if (u->slots[i].active && !u->slots[i].is_raw) {
             any_active = true;
             break;
         }
@@ -1249,12 +1391,14 @@ int tnp_usb_poll_hid(tnp_usb_t *u, tnp_usb_input_cb_t cb, void *ctx, int timeout
         if (isp_read32(u, ISP_REG_INT_PTD_DONEMAP, &donemap, timeout_ms) < 0) {
             return -1;
         }
+        u->pending_int_donemap |= donemap;
         bool rearm = false;
         for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
             tnp_usb_hid_slot_t *sl = &u->slots[i];
-            if (!sl->active || !(donemap & (1u << i))) {
+            if (!sl->active || sl->is_raw || !(u->pending_int_donemap & (1u << i))) {
                 continue;
             }
+            u->pending_int_donemap &= ~(1u << i);
             uint32_t dw3 = 0u;
             uint32_t base = ISP_INT_PTD_BASE + (uint32_t)i * 32u;
             if (isp_read32(u, base + 12u, &dw3, timeout_ms) < 0) {
@@ -1324,7 +1468,7 @@ int tnp_usb_set_kbd_leds(tnp_usb_t *u, uint8_t led_mask, int timeout_ms) {
     int rc = 0;
     for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
         tnp_usb_hid_slot_t *sl = &u->slots[i];
-        if (!sl->active || sl->kind != TNP_HID_KBD) {
+        if (!sl->active || sl->is_raw || sl->kind != TNP_HID_KBD) {
             continue;
         }
         uint8_t b = led_mask;
@@ -1351,4 +1495,366 @@ void tnp_usb_shutdown(tnp_usb_t *u) {
         tnp_session_set_ep_cb(u->session, u->prev_ep_cb, u->prev_ep_ctx);
     }
     u->initialized = false;
+}
+
+/* --- General-purpose G1 ISP1760 USB host API --- */
+
+void tnp_usb_set_auto_hid(tnp_usb_t *u, bool enable) {
+    if (!u) return;
+    u->disable_auto_hid = !enable;
+}
+
+const tnp_usb_dev_t *tnp_usb_find_dev(const tnp_usb_t *u, uint32_t dev_id) {
+    return find_dev_mut((tnp_usb_t *)u, dev_id);
+}
+
+static tnp_usb_ep_info_t *find_dev_ep(tnp_usb_dev_t *dev, uint8_t ep_addr) {
+    for (uint8_t i = 0u; i < dev->num_eps; i++) {
+        if (dev->eps[i].ep_addr == ep_addr) {
+            return &dev->eps[i];
+        }
+    }
+    return NULL;
+}
+
+int tnp_usb_claim_raw(tnp_usb_t *u, uint32_t dev_id, int timeout_ms) {
+    tnp_usb_dev_t *dev = find_dev_mut(u, dev_id);
+    if (!dev) return -1;
+    bool changed = false;
+    for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
+        if (u->slots[i].active && !u->slots[i].is_raw && u->slots[i].dev_id == dev_id) {
+            u->slots[i].active = false;
+            u->int_skipmap |= (1u << i);
+            u->pending_int_donemap &= ~(1u << i);
+            changed = true;
+        }
+    }
+    if (changed) {
+        (void)update_int_maps(u, timeout_ms);
+    }
+    dev->claimed_raw = true;
+    return 0;
+}
+
+int tnp_usb_release_raw(tnp_usb_t *u, uint32_t dev_id, int timeout_ms) {
+    tnp_usb_dev_t *dev = find_dev_mut(u, dev_id);
+    if (!dev) return -1;
+    bool changed = false;
+    for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
+        if (u->slots[i].active && u->slots[i].is_raw && u->slots[i].dev_id == dev_id) {
+            u->slots[i].active = false;
+            u->int_skipmap |= (1u << i);
+            u->pending_int_donemap &= ~(1u << i);
+            changed = true;
+        }
+    }
+    if (changed) {
+        (void)update_int_maps(u, timeout_ms);
+    }
+    dev->claimed_raw = false;
+    if (dev->is_boot_hid && !u->disable_auto_hid) {
+        (void)bind_boot_hid_slots(u, dev, timeout_ms);
+    }
+    return 0;
+}
+
+int tnp_usb_reset_dev(tnp_usb_t *u, uint32_t dev_id, int timeout_ms) {
+    tnp_usb_dev_t *dev = find_dev_mut(u, dev_id);
+    if (!dev || dev->hub_idx >= TNP_USB_MAX_HUBS || !u->hubs[dev->hub_idx].active) {
+        return -1;
+    }
+    tnp_usb_hub_t *h = &u->hubs[dev->hub_idx];
+    uint16_t hmps = h->ep0_max_packet ? h->ep0_max_packet : 64u;
+    if (usb_ctrl_xfer(u, h->dev_addr, h->speed, h->tt_hub_addr, h->tt_port, hmps,
+                      0x23u, USB_REQ_SET_FEATURE, USB_PORT_FEAT_RESET, dev->hub_port,
+                      NULL, 0u, NULL, timeout_ms) < 0) {
+        return -1;
+    }
+    usb_sleep_ms(60u);
+    (void)usb_ctrl_xfer(u, h->dev_addr, h->speed, h->tt_hub_addr, h->tt_port, hmps,
+                        0x23u, USB_REQ_CLEAR_FEATURE, USB_PORT_FEAT_C_RESET, dev->hub_port,
+                        NULL, 0u, NULL, timeout_ms);
+    usb_sleep_ms(25u);
+
+    /* Re-assign original USB address so caller's handle stays valid */
+    if (usb_ctrl_xfer(u, 0u, dev->speed, dev->tt_hub_addr, dev->tt_port,
+                      dev->ep0_max_packet ? dev->ep0_max_packet : 8u,
+                      0x00u, USB_REQ_SET_ADDRESS, dev->dev_addr, 0u,
+                      NULL, 0u, NULL, timeout_ms) < 0) {
+        return -1;
+    }
+    usb_sleep_ms(10u);
+    dev->cur_config = 0u;
+    for (uint8_t i = 0u; i < dev->num_eps; i++) {
+        dev->eps[i].toggle = 0u;
+    }
+    return 0;
+}
+
+tnp_usb_xfer_status_t tnp_usb_ctrl_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                        uint8_t req_type, uint8_t req,
+                                        uint16_t val, uint16_t idx,
+                                        uint8_t *data, uint16_t len,
+                                        size_t *actual_out, int timeout_ms) {
+    tnp_usb_dev_t *dev = find_dev_mut(u, dev_id);
+    if (!dev || !u->initialized) {
+        return TNP_USB_XFER_NODEV;
+    }
+    uint16_t mps = dev->ep0_max_packet ? dev->ep0_max_packet : 8u;
+    uint8_t setup[8] = {
+        req_type,
+        req,
+        (uint8_t)(val & 0xFFu),
+        (uint8_t)((val >> 8) & 0xFFu),
+        (uint8_t)(idx & 0xFFu),
+        (uint8_t)((idx >> 8) & 0xFFu),
+        (uint8_t)(len & 0xFFu),
+        (uint8_t)((len >> 8) & 0xFFu),
+    };
+    tnp_isp_ptd_cfg_t ptd = {
+        .dev_addr     = dev->dev_addr,
+        .ep           = 0u,
+        .ep_type      = ISP_EP_TYPE_CTRL,
+        .token        = ISP_TOKEN_SETUP,
+        .toggle       = 0u,
+        .tt_hub_addr  = dev->tt_hub_addr,
+        .tt_port      = dev->tt_port,
+        .max_packet   = mps,
+        .nr_bytes     = 8u,
+        .payload_addr = ISP_ATL_SLOT_0_PAYLOAD,
+        .speed        = dev->speed,
+    };
+    tnp_usb_xfer_status_t st = isp_atl_xfer_ex(u, &ptd, setup, NULL, 8u, NULL, NULL, timeout_ms);
+    if (st != TNP_USB_XFER_OK) {
+        return st;
+    }
+
+    bool is_in = (req_type & 0x80u) != 0u;
+    size_t total = 0u;
+    uint8_t toggle = 1u;
+    if (len > 0u && data) {
+        size_t off = 0u;
+        while (off < len) {
+            size_t chunk = (size_t)len - off;
+            if (chunk > mps) chunk = mps;
+            ptd.token = is_in ? ISP_TOKEN_IN : ISP_TOKEN_OUT;
+            ptd.toggle = toggle;
+            ptd.nr_bytes = (uint16_t)chunk;
+            size_t got = 0u;
+            st = isp_atl_xfer_ex(u, &ptd, is_in ? NULL : (data + off),
+                                 is_in ? (data + off) : NULL, chunk, &got, NULL, timeout_ms);
+            if (st != TNP_USB_XFER_OK) {
+                return st;
+            }
+            toggle ^= 1u;
+            off += got;
+            total += got;
+            if (is_in && got < chunk) break;
+        }
+    }
+    ptd.token = (len > 0u && is_in) ? ISP_TOKEN_OUT : ISP_TOKEN_IN;
+    ptd.toggle = 1u;
+    ptd.nr_bytes = 0u;
+    st = isp_atl_xfer_ex(u, &ptd, NULL, NULL, 0u, NULL, NULL, timeout_ms);
+    if (st != TNP_USB_XFER_OK) {
+        return st;
+    }
+    if (actual_out) *actual_out = total;
+
+    /* Track configuration / endpoint halt state changes */
+    if (req_type == 0x00u && req == USB_REQ_SET_CONFIG) {
+        dev->cur_config = (uint8_t)(val & 0xFFu);
+        for (uint8_t i = 0u; i < dev->num_eps; i++) {
+            dev->eps[i].toggle = 0u;
+        }
+    } else if (req_type == 0x02u && req == USB_REQ_CLEAR_FEATURE && val == 0u /* ENDPOINT_HALT */) {
+        tnp_usb_ep_info_t *ep = find_dev_ep(dev, (uint8_t)(idx & 0xFFu));
+        if (ep) ep->toggle = 0u;
+    }
+    return TNP_USB_XFER_OK;
+}
+
+static tnp_usb_xfer_status_t atl_data_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                           uint8_t ep_addr, uint8_t ep_type,
+                                           uint8_t *data, size_t len,
+                                           size_t *actual_out, int timeout_ms) {
+    tnp_usb_dev_t *dev = find_dev_mut(u, dev_id);
+    if (!dev || !u->initialized) {
+        return TNP_USB_XFER_NODEV;
+    }
+    tnp_usb_ep_info_t *ep = find_dev_ep(dev, ep_addr);
+    uint16_t mps = (ep && ep->max_packet > 0u) ? ep->max_packet : 64u;
+    uint8_t toggle = ep ? ep->toggle : 0u;
+    bool is_in = (ep_addr & 0x80u) != 0u;
+
+    size_t off = 0u;
+    do {
+        size_t chunk = (len > off) ? (len - off) : 0u;
+        if (chunk > ISP_ATL_BULK_MAX_CHUNK) {
+            chunk = ISP_ATL_BULK_MAX_CHUNK;
+        }
+        tnp_isp_ptd_cfg_t ptd = {
+            .dev_addr     = dev->dev_addr,
+            .ep           = (uint8_t)(ep_addr & 0x0Fu),
+            .ep_type      = ep_type,
+            .token        = is_in ? ISP_TOKEN_IN : ISP_TOKEN_OUT,
+            .toggle       = toggle,
+            .tt_hub_addr  = dev->tt_hub_addr,
+            .tt_port      = dev->tt_port,
+            .max_packet   = mps,
+            .nr_bytes     = (uint16_t)chunk,
+            .payload_addr = ISP_ATL_BULK_PAYLOAD,
+            .speed        = dev->speed,
+        };
+        size_t got = 0u;
+        uint8_t next_tog = toggle;
+        tnp_usb_xfer_status_t st = isp_atl_xfer_ex(
+            u, &ptd,
+            is_in ? NULL : (data ? data + off : NULL),
+            is_in ? (data ? data + off : NULL) : NULL,
+            chunk, &got, &next_tog, timeout_ms);
+        toggle = next_tog;
+        if (ep) ep->toggle = toggle;
+        if (st != TNP_USB_XFER_OK) {
+            if (actual_out) *actual_out = off;
+            return st;
+        }
+        off += got;
+        if (is_in && got < chunk) break;
+    } while (off < len);
+
+    if (actual_out) *actual_out = off;
+    return TNP_USB_XFER_OK;
+}
+
+tnp_usb_xfer_status_t tnp_usb_bulk_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                        uint8_t ep_addr, uint8_t *data, size_t len,
+                                        size_t *actual_out, int timeout_ms) {
+    return atl_data_xfer(u, dev_id, ep_addr, ISP_EP_TYPE_BULK, data, len, actual_out, timeout_ms);
+}
+
+tnp_usb_xfer_status_t tnp_usb_int_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                       uint8_t ep_addr, uint8_t *data, size_t len,
+                                       size_t *actual_out, int timeout_ms) {
+    return atl_data_xfer(u, dev_id, ep_addr, ISP_EP_TYPE_INT, data, len, actual_out, timeout_ms);
+}
+
+int tnp_usb_raw_int_start(tnp_usb_t *u, uint32_t dev_id, uint8_t ep_addr, int timeout_ms) {
+    tnp_usb_dev_t *dev = find_dev_mut(u, dev_id);
+    if (!dev || !u->initialized) return -1;
+    uint8_t ep_num = (uint8_t)(ep_addr & 0x0Fu);
+    for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
+        if (u->slots[i].active && u->slots[i].is_raw &&
+            u->slots[i].dev_id == dev_id && u->slots[i].ep_num == ep_num) {
+            return 0; /* already active */
+        }
+    }
+    int slot_idx = alloc_int_slot(u);
+    if (slot_idx < 0) return -1;
+    tnp_usb_ep_info_t *ep = find_dev_ep(dev, ep_addr);
+    uint16_t mps = (ep && ep->max_packet > 0u && ep->max_packet <= 64u) ? ep->max_packet : 64u;
+
+    tnp_usb_hid_slot_t *sl = &u->slots[slot_idx];
+    memset(sl, 0, sizeof(*sl));
+    sl->active         = true;
+    sl->is_raw         = true;
+    sl->dev_id         = dev_id;
+    sl->hub_idx        = dev->hub_idx;
+    sl->hub_port       = dev->hub_port;
+    sl->tt_hub_addr    = dev->tt_hub_addr;
+    sl->tt_port        = dev->tt_port;
+    sl->dev_addr       = dev->dev_addr;
+    sl->iface_num      = ep ? ep->iface_num : 0u;
+    sl->ep_num         = ep_num;
+    sl->toggle         = ep ? ep->toggle : 0u;
+    sl->max_packet     = mps;
+    sl->ep0_max_packet = dev->ep0_max_packet;
+    sl->vid            = dev->vid;
+    sl->pid            = dev->pid;
+    sl->payload_addr   = (uint16_t)(ISP_INT_PAYLOAD_BASE + (uint32_t)slot_idx * ISP_INT_PAYLOAD_STRIDE);
+    sl->speed          = dev->speed;
+    if (program_int_slot(u, (size_t)slot_idx, timeout_ms) < 0) {
+        sl->active = false;
+        return -1;
+    }
+    u->int_skipmap &= ~(1u << slot_idx);
+    (void)update_int_maps(u, timeout_ms);
+    return 0;
+}
+
+int tnp_usb_raw_int_stop(tnp_usb_t *u, uint32_t dev_id, uint8_t ep_addr, int timeout_ms) {
+    if (!u || !u->initialized) return -1;
+    uint8_t ep_num = (uint8_t)(ep_addr & 0x0Fu);
+    bool changed = false;
+    for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
+        if (u->slots[i].active && u->slots[i].is_raw &&
+            u->slots[i].dev_id == dev_id && u->slots[i].ep_num == ep_num) {
+            u->slots[i].active = false;
+            u->int_skipmap |= (1u << i);
+            u->pending_int_donemap &= ~(1u << i);
+            changed = true;
+        }
+    }
+    if (changed) {
+        (void)update_int_maps(u, timeout_ms);
+    }
+    return 0;
+}
+
+int tnp_usb_poll_raw_int(tnp_usb_t *u, tnp_usb_raw_int_cb_t cb, void *ctx, int timeout_ms) {
+    if (!u || !u->initialized) return 0;
+    bool any_raw = false;
+    for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
+        if (u->slots[i].active && u->slots[i].is_raw) {
+            any_raw = true;
+            break;
+        }
+    }
+    if (!any_raw) return 0;
+    uint32_t donemap = 0u;
+    if (isp_read32(u, ISP_REG_INT_PTD_DONEMAP, &donemap, timeout_ms) < 0) {
+        return -1;
+    }
+    u->pending_int_donemap |= donemap;
+    int count = 0;
+    bool rearm = false;
+    for (size_t i = 0; i < TNP_USB_MAX_SLOTS; i++) {
+        tnp_usb_hid_slot_t *sl = &u->slots[i];
+        if (!sl->active || !sl->is_raw || !(u->pending_int_donemap & (1u << i))) continue;
+        u->pending_int_donemap &= ~(1u << i);
+        uint32_t dw3 = 0u;
+        uint32_t base = ISP_INT_PTD_BASE + (uint32_t)i * 32u;
+        if (isp_read32(u, base + 12u, &dw3, timeout_ms) < 0) continue;
+        uint8_t next_toggle = sl->toggle;
+        tnp_usb_xfer_status_t st = tnp_usb_ptd_decode_status(dw3, &next_toggle);
+        size_t xfer_len = (sl->speed != TNP_USB_SPEED_HS)
+                              ? (size_t)(dw3 & 0x7FFu)
+                              : (size_t)(dw3 & 0x7FFFu);
+        if (st == TNP_USB_XFER_OK) {
+            sl->err_count = 0u;
+            sl->toggle = next_toggle;
+            if (xfer_len > 0u && xfer_len <= 64u) {
+                uint8_t rep[64];
+                if (isp_read_payload(u, sl->payload_addr, rep, xfer_len, timeout_ms) == 0) {
+                    if (cb) cb(sl->dev_id, (uint8_t)(0x80u | sl->ep_num), st, rep, xfer_len, ctx);
+                    count++;
+                }
+            }
+        } else {
+            sl->err_count++;
+            if (sl->err_count > 10u) {
+                if (cb) cb(sl->dev_id, (uint8_t)(0x80u | sl->ep_num), st, NULL, 0u, ctx);
+                sl->active = false;
+                u->int_skipmap |= (1u << i);
+                rearm = true;
+                continue;
+            }
+        }
+        (void)program_int_slot(u, i, timeout_ms);
+        rearm = true;
+    }
+    if (rearm) {
+        (void)update_int_maps(u, timeout_ms);
+    }
+    return count;
 }

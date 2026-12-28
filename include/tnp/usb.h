@@ -97,6 +97,58 @@ typedef enum {
 #define TNP_USB_MAX_HUBS     8u
 #define TNP_USB_MAX_HUB_PORT 8u
 #define TNP_USB_RX_RING_CAP  16u
+#define TNP_USB_MAX_DEVS     16u
+#define TNP_USB_MAX_CFG_DESC 1024u
+#define TNP_USB_MAX_EPS      32u
+
+#define ISP_ATL_BULK_PAYLOAD   0x3000u
+#define ISP_ATL_BULK_MAX_CHUNK 4096u
+
+typedef enum {
+    TNP_USB_XFER_OK      = 0,
+    TNP_USB_XFER_STALL   = 1,
+    TNP_USB_XFER_BABBLE  = 2,
+    TNP_USB_XFER_TIMEOUT = 3,
+    TNP_USB_XFER_IOERR   = 4,
+    TNP_USB_XFER_NODEV   = 5,
+} tnp_usb_xfer_status_t;
+
+typedef struct {
+    uint8_t  ep_addr;     /* full address incl. 0x80 IN bit */
+    uint8_t  bm_attr;     /* bits 1:0 = transfer type */
+    uint16_t max_packet;
+    uint8_t  interval;
+    uint8_t  iface_num;
+    uint8_t  alt_setting;
+    uint8_t  toggle;
+} tnp_usb_ep_info_t;
+
+typedef struct {
+    bool              active;
+    uint32_t          id;           /* monotonic non-zero device ID */
+    uint8_t           hub_idx;
+    uint8_t           hub_port;
+    uint8_t           tt_hub_addr;
+    uint8_t           tt_port;
+    uint8_t           dev_addr;
+    tnp_usb_speed_t   speed;
+    uint16_t          ep0_max_packet;
+    uint16_t          vid;
+    uint16_t          pid;
+    uint8_t           dev_class;
+    uint8_t           dev_subclass;
+    uint8_t           dev_proto;
+    uint16_t          bcd_device;
+    uint8_t           num_configs;
+    uint8_t           cur_config;
+    uint8_t           dev_desc[18];
+    uint8_t           cfg_desc[TNP_USB_MAX_CFG_DESC];
+    uint16_t          cfg_desc_len;
+    tnp_usb_ep_info_t eps[TNP_USB_MAX_EPS];
+    uint8_t           num_eps;
+    bool              is_boot_hid;
+    bool              claimed_raw;
+} tnp_usb_dev_t;
 
 typedef struct {
     bool            active;
@@ -115,6 +167,8 @@ typedef struct {
 
 typedef struct {
     bool            active;
+    bool            is_raw;
+    uint32_t        dev_id;
     tnp_hid_kind_t  kind;
     uint8_t         hub_idx;
     uint8_t         hub_port;
@@ -134,6 +188,10 @@ typedef struct {
     uint8_t         prev_kbd[8];
     uint8_t         prev_btn;
 } tnp_usb_hid_slot_t;
+
+typedef void (*tnp_usb_raw_int_cb_t)(uint32_t dev_id, uint8_t ep_addr,
+                                     tnp_usb_xfer_status_t status,
+                                     const uint8_t *data, size_t len, void *ctx);
 
 typedef struct {
     uint16_t len;
@@ -156,11 +214,15 @@ typedef struct {
     uint8_t            hub_nports;
     uint8_t            hub_addr;
     uint8_t            next_addr;
+    uint32_t           next_dev_id;
+    bool               disable_auto_hid;
     uint32_t           port_present_mask;
     uint32_t           topology_seq;
     uint32_t           int_skipmap;
+    uint32_t           pending_int_donemap;
     uint64_t           last_scan_ms;
     tnp_usb_hub_t      hubs[TNP_USB_MAX_HUBS];
+    tnp_usb_dev_t      devs[TNP_USB_MAX_DEVS];
     tnp_usb_hid_slot_t slots[TNP_USB_MAX_SLOTS];
     tnp_usb_rx_item_t  rx_ring[TNP_USB_RX_RING_CAP];
     size_t             rx_head;
@@ -177,8 +239,14 @@ int  tnp_isp_unpack_read_rsp(const uint8_t *buf, size_t len,
                              uint32_t *byte_addr_out, uint16_t *seq_out,
                              uint32_t *words_out, size_t max_words);
 
-/* Pure ISP1760 PTD builder (exported for unit tests) */
+/* Pure ISP1760 PTD builder & status decoder (exported for unit tests) */
 void tnp_isp_build_ptd(const tnp_isp_ptd_cfg_t *cfg, uint32_t dw[8]);
+tnp_usb_xfer_status_t tnp_usb_ptd_decode_status(uint32_t dw3, uint8_t *next_toggle_out);
+
+/* Pure USB configuration descriptor parser (exported for unit tests) */
+size_t tnp_usb_parse_config_desc(const uint8_t *cfg, size_t cfg_len,
+                                 tnp_usb_ep_info_t *eps, size_t max_eps,
+                                 bool *is_boot_hid_out);
 
 /* Pure USB HID boot-protocol report decoders (exported for unit tests) */
 size_t tnp_hid_decode_kbd_report(uint8_t prev[8], const uint8_t cur[8], size_t len,
@@ -192,5 +260,26 @@ int  tnp_usb_scan_hub_ports(tnp_usb_t *u, int timeout_ms);
 int  tnp_usb_poll_hid(tnp_usb_t *u, tnp_usb_input_cb_t cb, void *ctx, int timeout_ms);
 int  tnp_usb_set_kbd_leds(tnp_usb_t *u, uint8_t led_mask, int timeout_ms);
 void tnp_usb_shutdown(tnp_usb_t *u);
+
+/* General-purpose G1 ISP1760 host API (for USB redirection / usbredir) */
+void tnp_usb_set_auto_hid(tnp_usb_t *u, bool enable);
+const tnp_usb_dev_t *tnp_usb_find_dev(const tnp_usb_t *u, uint32_t dev_id);
+int  tnp_usb_claim_raw(tnp_usb_t *u, uint32_t dev_id, int timeout_ms);
+int  tnp_usb_release_raw(tnp_usb_t *u, uint32_t dev_id, int timeout_ms);
+int  tnp_usb_reset_dev(tnp_usb_t *u, uint32_t dev_id, int timeout_ms);
+tnp_usb_xfer_status_t tnp_usb_ctrl_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                        uint8_t req_type, uint8_t req,
+                                        uint16_t val, uint16_t idx,
+                                        uint8_t *data, uint16_t len,
+                                        size_t *actual_out, int timeout_ms);
+tnp_usb_xfer_status_t tnp_usb_bulk_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                        uint8_t ep_addr, uint8_t *data, size_t len,
+                                        size_t *actual_out, int timeout_ms);
+tnp_usb_xfer_status_t tnp_usb_int_xfer(tnp_usb_t *u, uint32_t dev_id,
+                                       uint8_t ep_addr, uint8_t *data, size_t len,
+                                       size_t *actual_out, int timeout_ms);
+int  tnp_usb_raw_int_start(tnp_usb_t *u, uint32_t dev_id, uint8_t ep_addr, int timeout_ms);
+int  tnp_usb_raw_int_stop(tnp_usb_t *u, uint32_t dev_id, uint8_t ep_addr, int timeout_ms);
+int  tnp_usb_poll_raw_int(tnp_usb_t *u, tnp_usb_raw_int_cb_t cb, void *ctx, int timeout_ms);
 
 #endif /* TNP_USB_H */
