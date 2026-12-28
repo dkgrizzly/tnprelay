@@ -47,7 +47,7 @@ autoconnect = false
 # autoconnect = true
 # command = /usr/local/bin/panovnc --ip %i --mac %m --host 10.0.0.10 --port 5900
 #
-# RDP relay (panordp; supports --user, --domain, --passwd-file, --cert-tofu, --cert-ignore, --no-nla, --no-gfx):
+# RDP relay (panordp; supports --user, --domain, --passwd-file, --cert-tofu, --cert-ignore, --no-nla, --no-gfx, --audio auto|rdp|pipewire|none, --no-mic):
 # [00:1c:02:11:22:34]
 # enabled = true
 # autoconnect = true

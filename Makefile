@@ -97,7 +97,8 @@ PANOVNC_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANOVNC_LIB_SRCS))
 
 PANORDP_LIB_SRCS := \
 	src/panordp/keymap.c \
-	src/panordp/util.c
+	src/panordp/util.c \
+	src/panordp/audio.c
 PANORDP_MAIN_OBJ := $(OBJDIR)/src/panordp/main.o
 PANORDP_LIB_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(PANORDP_LIB_SRCS))
 
@@ -230,7 +231,7 @@ $(PANORDP_MAIN_OBJ): src/panordp/main.c
 
 $(PANORDP): $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(FREERDP_LIBS)
+	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(PANORDP_MAIN_OBJ) $(PANORDP_LIB_OBJS) $(LIBTNP) $(LDLIBS) $(FREERDP_LIBS) -lm
 
 $(TEST_RDP_OBJ): tests/test_rdp.c
 	@mkdir -p $(dir $@)
@@ -238,7 +239,7 @@ $(TEST_RDP_OBJ): tests/test_rdp.c
 
 $(TEST_RDP): $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(TEST_RDP_OBJ) $(PANORDP_LIB_OBJS) $(LDLIBS) -lm
 
 $(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)

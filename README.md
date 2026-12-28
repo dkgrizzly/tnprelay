@@ -119,13 +119,20 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
     - Security & Auth: NLA/CredSSP, TLS, and RDP security (`--user`, `--domain`, `--passwd-file` or `$PANO_RDP_PASSWORD`, `--no-nla`); strict CA verification by default with `--cert-tofu` (stores new cert, rejects changes) and `--cert-ignore` (accepts untrusted/self-signed certs for the session).
     - Cursor & Input: G1 EP5 32×32 ARGB hardware cursor (`--no-hw-cursor` to disable, large-pointer crop/hotspot clamping) and G1 ISP1760 USB HID keyboard/mouse forwarding (`--no-usb` / `--view-only`, XT Set-1 extended scancodes, Lock LED ↔ `KBD_SYNC_*` sync).
     - Thread-safe TNP I/O with recursive mutex guarding G1 session/USB access from FreeRDP worker threads and `MSG_DONTWAIT` socket reads.
+  - **Milestone 2 (Audio: `RDPSND`, `AUDIN`, PipeWire Bridge):**
+    - Audio flags: `--audio <auto|rdp|pipewire|none>` (default `auto`), `--no-audio`, `--no-mic`, `--audio-rate <48000|44100|22050|8000>`, `--audio-socket <path>`, and `--audio-bin <path>`.
+    - Custom FreeRDP 3 `pano` backends for `RDPSND` playback (stereo/mono `S16_LE` resampled and noise-shaped to G1 WM8750BL/EP3 `S8` mono, with volume/mute sync) and `AUDIN` mic capture (G1 EP3 capture resampled to the negotiated RDP PCM format).
+    - Optional `--audio pipewire` mode bridges G1 audio to the standalone `pano-audio` daemon over `AF_UNIX` `SOCK_SEQPACKET` IPC (removing static `rdpsnd` when RDP audio is inactive).
 
 ```sh
-# Basic RDP connection (EDID negotiation + USB HID + HW cursor):
+# Basic RDP connection (EDID negotiation + USB HID + HW cursor + RDPSND/AUDIN):
 ./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --user alice --passwd-file ~/.rdp/pw
 
-# Self-signed TLS / xrdp without NLA:
-./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --port 3389 --no-nla --cert-ignore
+# PipeWire bridge instead of RDP audio channels:
+./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --audio pipewire --user alice --passwd-file ~/.rdp/pw
+
+# Self-signed TLS / xrdp without NLA (playback only, mic disabled):
+./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --port 3389 --no-nla --cert-ignore --no-mic
 
 # Trust-on-first-use certificate pinning:
 ./build/panordp --ip 10.0.0.2 --host 10.0.0.11 --cert-tofu
@@ -137,8 +144,7 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 ## Roadmap
 
 - `panovnc` Milestones 1 & 2 complete (core RFB 3.8, VeNCrypt/ARD/Tight auth, QEMU Audio, PipeWire bridge).
-- `panordp` Milestone 1 complete (FreeRDP 3 `RDPGFX`/`DISP`, NLA/TLS/cert policies, EP5 HW cursor, USB HID).
-- Next: `panordp` Milestone 2 (`RDPSND` playback, `AUDIN` mic capture, and optional PipeWire bridge).
+- `panordp` Milestones 1 & 2 complete (FreeRDP 3 `RDPGFX`/`DISP`, NLA/TLS/cert policies, EP5 HW cursor, USB HID, `RDPSND`/`AUDIN`, PipeWire bridge).
 
 ## Documentation
 

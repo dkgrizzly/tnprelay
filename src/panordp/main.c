@@ -1,6 +1,9 @@
+#include "audio.h"
 #include "keymap.h"
 #include "util.h"
 
+#include "tnp/audio.h"
+#include "tnp/audio_ipc.h"
 #include "tnp/protocol.h"
 #include "tnp/session.h"
 #include "tnp/usb.h"
@@ -10,9 +13,12 @@
 #include <freerdp/channels/disp.h>
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/client.h>
+#include <freerdp/client/audin.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/client/rdpsnd.h>
+#include <freerdp/codec/audio.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/error.h>
 #include <freerdp/event.h>
@@ -26,6 +32,9 @@
 #include <winpr/synch.h>
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -33,7 +42,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define AUDIO_TX_RING_CAP 16384u
+
+typedef enum {
+    PANO_AUD_MODE_AUTO     = 0,
+    PANO_AUD_MODE_RDP      = 1,
+    PANO_AUD_MODE_PIPEWIRE = 2,
+    PANO_AUD_MODE_NONE     = 3,
+} pano_audio_mode_t;
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -61,7 +87,12 @@ typedef struct {
     bool        no_usb;
     bool        no_hw_cursor;
     bool        no_hardware;
+    bool        no_mic;
     bool        verbose;
+    pano_audio_mode_t audio_mode;
+    uint32_t    audio_rate;
+    const char *audio_socket;
+    const char *audio_bin;
     int         reconnect_sec;
     int         duration_sec;
     uint64_t    max_frames;
@@ -82,6 +113,37 @@ typedef struct {
     bool                 tnp_open;
     tnp_usb_t            usb;
     bool                 usb_active;
+    tnp_audio_t          audio;
+    bool                 audio_active;
+    pthread_mutex_t      audio_mu;
+    int8_t               audio_tx_ring[AUDIO_TX_RING_CAP];
+    size_t               audio_tx_head;
+    size_t               audio_tx_tail;
+    size_t               audio_tx_count;
+    rdp_audio_resampler_t tx_rs;
+    rdp_audio_resampler_t rx_rs;
+    bool                 rdpsnd_loaded;
+    bool                 rdpsnd_open;
+    AUDIO_FORMAT         rdpsnd_fmt;
+    uint8_t              rdpsnd_vol_pct;
+    bool                 rdpsnd_muted;
+    uint64_t             rdpsnd_pkts;
+    bool                 audin_loaded;
+    bool                 audin_open;
+    AUDIO_FORMAT         audin_fmt;
+    UINT32               audin_frames_per_pkt;
+    AudinReceive         audin_receive;
+    void                *audin_userdata;
+    int16_t              audin_stage[4096];
+    size_t               audin_stage_samples;
+    uint64_t             audin_pkts;
+    bool                 audio_pw_started;
+    char                 audio_sock_path[128];
+    int                  audio_listen_fd;
+    int                  audio_client_fd;
+    pid_t                audio_pid;
+    bool                 pw_tx_active;
+    bool                 pw_rx_active;
     bool                 hw_cursor_active;
     bool                 irq_exit;
 
@@ -142,6 +204,12 @@ static void usage(const char *prog) {
         "  --no-usb               Disable G1 ISP1760 USB HID input\n"
         "  --no-hw-cursor         Disable G1 EP5 hardware cursor\n"
         "  --no-hardware          Connect to RDP without Pano hardware (smoke test)\n"
+        "  --audio <mode>         Audio mode: auto | rdp | pipewire | none (default: auto)\n"
+        "  --no-audio             Disable audio (alias for --audio none)\n"
+        "  --no-mic               Disable AUDIN microphone capture\n"
+        "  --audio-rate <hz>      Audio sample rate: 48000|44100|22050|8000 (default: 48000)\n"
+        "  --audio-socket <path>  AF_UNIX SOCK_SEQPACKET path for pano-audio\n"
+        "  --audio-bin <path>     Path to pano-audio binary\n"
         "  --reconnect <sec>      Reconnect on RDP disconnect after N seconds (default: 0=exit)\n"
         "  --duration <sec>       Exit cleanly after N seconds (testing)\n"
         "  --max-frames <n>       Exit cleanly after N painted frames (testing)\n"
@@ -836,10 +904,729 @@ static int init_hardware(app_t *app) {
             fprintf(stderr, "panordp: warning: USB init failed, continuing without HID\n");
         }
     }
+
+    if (app->opts.audio_mode != PANO_AUD_MODE_NONE) {
+        if (tnp_audio_init_g1(&app->audio, &app->tnp, app->opts.audio_rate, 1500) == 0) {
+            app->audio_active = true;
+            if (app->opts.audio_socket && *app->opts.audio_socket) {
+                snprintf(app->audio_sock_path, sizeof(app->audio_sock_path),
+                         "%s", app->opts.audio_socket);
+            } else {
+                snprintf(app->audio_sock_path, sizeof(app->audio_sock_path),
+                         "/tmp/panordp-%ld-audio.sock", (long)getpid());
+            }
+            if (app->opts.verbose) {
+                fprintf(stderr, "panordp: G1 WM8750BL audio ready (%u Hz S8 mono EP3)\n",
+                        (unsigned)app->opts.audio_rate);
+            }
+        } else {
+            fprintf(stderr, "panordp: warning: G1 audio init failed, continuing without audio\n");
+        }
+    }
     return 0;
 }
 
+static void audio_tx_push(app_t *app, const int8_t *samples, size_t n) {
+    if (!samples || n == 0u) {
+        return;
+    }
+    pthread_mutex_lock(&app->audio_mu);
+    for (size_t i = 0u; i < n; i++) {
+        if (app->audio_tx_count == AUDIO_TX_RING_CAP) {
+            app->audio_tx_tail = (app->audio_tx_tail + 1u) % AUDIO_TX_RING_CAP;
+            app->audio_tx_count--;
+        }
+        app->audio_tx_ring[app->audio_tx_head] = samples[i];
+        app->audio_tx_head = (app->audio_tx_head + 1u) % AUDIO_TX_RING_CAP;
+        app->audio_tx_count++;
+    }
+    pthread_mutex_unlock(&app->audio_mu);
+}
+
+static size_t audio_tx_pop(app_t *app, int8_t *out, size_t max_n) {
+    size_t got = 0u;
+    pthread_mutex_lock(&app->audio_mu);
+    while (got < max_n && app->audio_tx_count > 0u) {
+        out[got++] = app->audio_tx_ring[app->audio_tx_tail];
+        app->audio_tx_tail = (app->audio_tx_tail + 1u) % AUDIO_TX_RING_CAP;
+        app->audio_tx_count--;
+    }
+    pthread_mutex_unlock(&app->audio_mu);
+    return got;
+}
+
+static void update_g1_audio_stream(app_t *app) {
+    if (!app->audio_active) {
+        return;
+    }
+    bool tx = false;
+    bool rx = false;
+    pthread_mutex_lock(&app->audio_mu);
+    tx = app->rdpsnd_open || app->pw_tx_active;
+    rx = app->audin_open || app->pw_rx_active;
+    if (!tx) {
+        app->audio_tx_head = app->audio_tx_tail = app->audio_tx_count = 0u;
+    }
+    pthread_mutex_unlock(&app->audio_mu);
+
+    pthread_mutex_lock(&app->tnp_mu);
+    (void)tnp_audio_set_stream(&app->audio, tx, rx, 500);
+    pthread_mutex_unlock(&app->tnp_mu);
+}
+
+static bool detect_audio_bin(const char *argv0, char *out, size_t out_cap) {
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            if (strlen(exe) + 12u < PATH_MAX) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%s/pano-audio", exe);
+                if (access(cand, X_OK) == 0) {
+                    snprintf(out, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+    if (argv0) {
+        const char *slash = strrchr(argv0, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - argv0);
+            if (dlen > 0u && dlen + 20u < PATH_MAX) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%.*s/pano-audio", (int)dlen, argv0);
+                if (access(cand, X_OK) == 0) {
+                    snprintf(out, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+    if (access("/usr/local/bin/pano-audio", X_OK) == 0) {
+        snprintf(out, out_cap, "/usr/local/bin/pano-audio");
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static void stop_pipewire_bridge(app_t *app) {
+    if (app->audio_client_fd >= 0) {
+        close(app->audio_client_fd);
+        app->audio_client_fd = -1;
+    }
+    if (app->audio_listen_fd >= 0) {
+        close(app->audio_listen_fd);
+        app->audio_listen_fd = -1;
+    }
+    if (app->audio_pid > 0) {
+        kill(app->audio_pid, SIGTERM);
+        int status = 0;
+        (void)waitpid(app->audio_pid, &status, 0);
+        app->audio_pid = -1;
+    }
+    if (app->audio_pw_started && app->audio_sock_path[0]) {
+        unlink(app->audio_sock_path);
+    }
+    app->audio_pw_started = false;
+    app->pw_tx_active = false;
+    app->pw_rx_active = false;
+}
+
+static void start_pipewire_bridge(app_t *app, const char *argv0) {
+    if (app->audio_pw_started || !app->audio_active || !app->audio_sock_path[0]) {
+        return;
+    }
+    char bin_path[PATH_MAX];
+    if (app->opts.audio_bin && *app->opts.audio_bin) {
+        snprintf(bin_path, sizeof(bin_path), "%s", app->opts.audio_bin);
+    } else if (!detect_audio_bin(argv0, bin_path, sizeof(bin_path))) {
+        fprintf(stderr, "panordp: pano-audio binary not found; disabling PipeWire bridge\n");
+        return;
+    }
+
+    int lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (lfd < 0) {
+        return;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(app->audio_sock_path) >= sizeof(addr.sun_path)) {
+        close(lfd);
+        return;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", app->audio_sock_path);
+    unlink(app->audio_sock_path);
+    if (bind(lfd, (const struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(lfd, 2) < 0) {
+        fprintf(stderr, "panordp: audio IPC bind %s failed: %s\n",
+                app->audio_sock_path, strerror(errno));
+        close(lfd);
+        return;
+    }
+    int fl = fcntl(lfd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+    }
+    app->audio_listen_fd = lfd;
+    app->audio_pw_started = true;
+
+    char rate_s[16], name_s[96];
+    snprintf(rate_s, sizeof(rate_s), "%u", (unsigned)app->opts.audio_rate);
+    snprintf(name_s, sizeof(name_s), "pano-%s", app->opts.pano_ip ? app->opts.pano_ip : "g1");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *args[] = { bin_path, "--socket", app->audio_sock_path,
+                         "--rate", rate_s, "--name", name_s, NULL };
+        execv(bin_path, args);
+        _exit(127);
+    } else if (pid > 0) {
+        app->audio_pid = pid;
+        if (app->opts.verbose) {
+            fprintf(stderr, "panordp: started pano-audio (pid=%d, socket=%s, %u Hz)\n",
+                    (int)pid, app->audio_sock_path, (unsigned)app->opts.audio_rate);
+        }
+    } else {
+        stop_pipewire_bridge(app);
+    }
+}
+
+static void handle_audio_accept(app_t *app) {
+    int cfd = accept(app->audio_listen_fd, NULL, NULL);
+    if (cfd < 0) {
+        return;
+    }
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+    }
+    if (app->audio_client_fd >= 0) {
+        close(app->audio_client_fd);
+    }
+    app->audio_client_fd = cfd;
+
+    pano_audio_hello_t hello = {
+        .sample_rate = app->opts.audio_rate,
+        .tx_channels = 2u,
+        .rx_channels = 1u,
+        .reserved = 0u,
+    };
+    uint8_t msg[sizeof(pano_audio_msg_hdr_t) + sizeof(hello)];
+    size_t mlen = pano_audio_pack_msg(msg, sizeof(msg), PANO_AUD_MSG_HELLO,
+                                      0u, 0u, 0u, &hello, (uint32_t)sizeof(hello));
+    if (mlen > 0u) {
+        (void)send(cfd, msg, mlen, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+}
+
+static void handle_audio_ipc_rx(app_t *app) {
+    uint8_t buf[sizeof(pano_audio_msg_hdr_t) + PANO_AUDIO_IPC_MAX_PAYLOAD];
+    for (;;) {
+        ssize_t n = recv(app->audio_client_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+            }
+            close(app->audio_client_fd);
+            app->audio_client_fd = -1;
+            break;
+        }
+        if (n == 0) {
+            close(app->audio_client_fd);
+            app->audio_client_fd = -1;
+            break;
+        }
+        if ((size_t)n < sizeof(pano_audio_msg_hdr_t)) {
+            continue;
+        }
+        pano_audio_msg_hdr_t hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (!pano_audio_hdr_valid(&hdr, (size_t)n)) {
+            continue;
+        }
+        const uint8_t *pay = buf + sizeof(hdr);
+        if (hdr.type == PANO_AUD_MSG_PLAYBACK) {
+            unsigned ch = hdr.arg0 ? (unsigned)hdr.arg0 : 2u;
+            size_t fbytes = ch * sizeof(int16_t);
+            if (fbytes == 0u || hdr.payload_len < fbytes) continue;
+            size_t nframes = hdr.payload_len / fbytes;
+            if (nframes > 2048u) nframes = 2048u;
+            int16_t pcm[4096];
+            int8_t s8[2048];
+            memcpy(pcm, pay, nframes * fbytes);
+            pthread_mutex_lock(&app->audio_mu);
+            size_t ns = tnp_audio_s16_to_s8(pcm, nframes, ch, s8, &app->audio.tx_err_state);
+            pthread_mutex_unlock(&app->audio_mu);
+            audio_tx_push(app, s8, ns);
+        } else if (hdr.type == PANO_AUD_MSG_STREAM_CTL && app->audio_active) {
+            pthread_mutex_lock(&app->audio_mu);
+            app->pw_tx_active = (hdr.arg0 != 0u);
+            app->pw_rx_active = (hdr.arg1 != 0u);
+            pthread_mutex_unlock(&app->audio_mu);
+            update_g1_audio_stream(app);
+        } else if (hdr.type == PANO_AUD_MSG_VOL_CTL && app->audio_active) {
+            uint8_t pct = (hdr.arg1 > 100u) ? 100u : hdr.arg1;
+            bool muted = (hdr.flags != 0u);
+            pthread_mutex_lock(&app->tnp_mu);
+            if (hdr.arg0 == 0u) {
+                (void)tnp_audio_set_playback_vol(&app->audio, pct, muted, 500);
+            } else {
+                (void)tnp_audio_set_capture_vol(&app->audio, pct, muted, 500);
+            }
+            pthread_mutex_unlock(&app->tnp_mu);
+        }
+    }
+}
+
+static void audio_tick(app_t *app) {
+    if (!app->audio_active) {
+        return;
+    }
+
+    bool tx_on = false;
+    bool rx_on = false;
+    size_t queued = 0u;
+    pthread_mutex_lock(&app->audio_mu);
+    tx_on = app->audio.tx_enabled;
+    rx_on = app->audio.rx_enabled;
+    queued = app->audio_tx_count;
+    pthread_mutex_unlock(&app->audio_mu);
+
+    if (tx_on || queued > 0u) {
+        uint16_t consumed = 0u;
+        bool underrun = false, overflow = false;
+        pthread_mutex_lock(&app->tnp_mu);
+        (void)tnp_audio_poll_status(&app->audio, &consumed, &underrun, &overflow, 200);
+        int32_t est = app->audio.fifo_est_bytes;
+        pthread_mutex_unlock(&app->tnp_mu);
+
+        if (est < (int32_t)TNP_AUDIO_TX_TARGET_BYTES && queued > 0u) {
+            size_t want = (size_t)((int32_t)TNP_AUDIO_TX_TARGET_BYTES - est);
+            if (want > 2048u) want = 2048u;
+            int8_t s8[2048];
+            size_t got = audio_tx_pop(app, s8, want);
+            if (got > 0u) {
+                pthread_mutex_lock(&app->tnp_mu);
+                (void)tnp_audio_send_s8(&app->audio, s8, got, 500);
+                pthread_mutex_unlock(&app->tnp_mu);
+            }
+        }
+    }
+
+    if (rx_on) {
+        int16_t cap_in[1024];
+        pthread_mutex_lock(&app->tnp_mu);
+        size_t got = tnp_audio_pop_rx(&app->audio, cap_in, 1024u);
+        pthread_mutex_unlock(&app->tnp_mu);
+
+        if (got > 0u) {
+            AudinReceive recv_cb = NULL;
+            void *recv_ud = NULL;
+            AUDIO_FORMAT fmt;
+            memset(&fmt, 0, sizeof(fmt));
+            UINT32 fpp = 0u;
+            bool do_audin = false;
+
+            pthread_mutex_lock(&app->audio_mu);
+            if (app->audin_open && app->audin_receive && app->audin_fmt.nSamplesPerSec > 0u) {
+                do_audin = true;
+                recv_cb = app->audin_receive;
+                recv_ud = app->audin_userdata;
+                fmt = app->audin_fmt;
+                fpp = app->audin_frames_per_pkt;
+                if (fpp == 0u) fpp = fmt.nSamplesPerSec / 50u;
+                unsigned out_ch = (fmt.nChannels == 2u) ? 2u : 1u;
+                int16_t resamp[4096];
+                size_t cap_frames = sizeof(resamp) / (sizeof(int16_t) * out_ch);
+                size_t out_frames = rdp_audio_resample_mono_to_pcm(
+                    &app->rx_rs, cap_in, got, app->opts.audio_rate,
+                    fmt.nSamplesPerSec, out_ch, resamp, cap_frames);
+                size_t out_samples = out_frames * out_ch;
+                if (app->audin_stage_samples + out_samples <= 4096u) {
+                    memcpy(app->audin_stage + app->audin_stage_samples,
+                           resamp, out_samples * sizeof(int16_t));
+                    app->audin_stage_samples += out_samples;
+                }
+            }
+            pthread_mutex_unlock(&app->audio_mu);
+
+            if (do_audin) {
+                unsigned out_ch = (fmt.nChannels == 2u) ? 2u : 1u;
+                size_t pkt_samples = (size_t)fpp * out_ch;
+                for (;;) {
+                    int16_t pkt[4096];
+                    bool have_pkt = false;
+                    pthread_mutex_lock(&app->audio_mu);
+                    if (app->audin_open && pkt_samples > 0u && pkt_samples <= 4096u &&
+                        app->audin_stage_samples >= pkt_samples) {
+                        memcpy(pkt, app->audin_stage, pkt_samples * sizeof(int16_t));
+                        size_t rem = app->audin_stage_samples - pkt_samples;
+                        if (rem > 0u) {
+                            memmove(app->audin_stage, app->audin_stage + pkt_samples,
+                                    rem * sizeof(int16_t));
+                        }
+                        app->audin_stage_samples = rem;
+                        app->audin_pkts++;
+                        have_pkt = true;
+                    }
+                    pthread_mutex_unlock(&app->audio_mu);
+                    if (!have_pkt) {
+                        break;
+                    }
+                    (void)recv_cb(&fmt, (const BYTE *)pkt, pkt_samples * sizeof(int16_t), recv_ud);
+                }
+            } else if (app->audio_client_fd >= 0 && app->pw_rx_active) {
+                uint8_t msg[sizeof(pano_audio_msg_hdr_t) + 2048u];
+                size_t bytes = got * sizeof(int16_t);
+                if (bytes > 2048u) bytes = 2048u;
+                size_t mlen = pano_audio_pack_msg(msg, sizeof(msg), PANO_AUD_MSG_CAPTURE,
+                                                  1u, 0u, 0u, cap_in, (uint32_t)bytes);
+                if (mlen > 0u) {
+                    (void)send(app->audio_client_fd, msg, mlen, MSG_DONTWAIT | MSG_NOSIGNAL);
+                }
+            }
+        }
+    }
+}
+
+/* --- Custom FreeRDP 3 RDPSND & AUDIN device subsystems ("pano") --- */
+
+typedef struct {
+    rdpsndDevicePlugin iface;
+    app_t             *app;
+} pano_rdpsnd_device_t;
+
+typedef struct {
+    IAudinDevice iface;
+    app_t       *app;
+} pano_audin_device_t;
+
+static BOOL pano_pcm_format_ok(const AUDIO_FORMAT *fmt) {
+    if (!fmt) {
+        return FALSE;
+    }
+    return (fmt->wFormatTag == WAVE_FORMAT_PCM &&
+            fmt->wBitsPerSample == 16u &&
+            (fmt->nChannels == 1u || fmt->nChannels == 2u) &&
+            fmt->nSamplesPerSec >= 8000u &&
+            fmt->nSamplesPerSec <= 48000u) ? TRUE : FALSE;
+}
+
+static BOOL rdpsnd_fmt_supported(rdpsndDevicePlugin *device, const AUDIO_FORMAT *format) {
+    (void)device;
+    return pano_pcm_format_ok(format);
+}
+
+static BOOL rdpsnd_default_format(rdpsndDevicePlugin *device, const AUDIO_FORMAT *desired,
+                                  AUDIO_FORMAT *default_fmt) {
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!default_fmt) {
+        return FALSE;
+    }
+    memset(default_fmt, 0, sizeof(*default_fmt));
+    UINT16 ch = (desired && desired->nChannels == 1u) ? 1u : 2u;
+    UINT32 rate = (dev && dev->app && dev->app->opts.audio_rate > 0u)
+                  ? dev->app->opts.audio_rate : TNP_AUDIO_DEFAULT_RATE;
+    if (desired && desired->nSamplesPerSec >= 8000u && desired->nSamplesPerSec <= 48000u) {
+        rate = desired->nSamplesPerSec;
+    }
+    default_fmt->wFormatTag = WAVE_FORMAT_PCM;
+    default_fmt->nChannels = ch;
+    default_fmt->nSamplesPerSec = rate;
+    default_fmt->wBitsPerSample = 16u;
+    default_fmt->nBlockAlign = (UINT16)(ch * 2u);
+    default_fmt->nAvgBytesPerSec = rate * default_fmt->nBlockAlign;
+    return TRUE;
+}
+
+static BOOL rdpsnd_open(rdpsndDevicePlugin *device, const AUDIO_FORMAT *format, UINT32 latency) {
+    (void)latency;
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!dev || !dev->app || !pano_pcm_format_ok(format)) {
+        return FALSE;
+    }
+    app_t *app = dev->app;
+    pthread_mutex_lock(&app->audio_mu);
+    app->rdpsnd_fmt = *format;
+    app->rdpsnd_open = true;
+    rdp_audio_resampler_reset(&app->tx_rs);
+    pthread_mutex_unlock(&app->audio_mu);
+    update_g1_audio_stream(app);
+    if (app->opts.verbose) {
+        fprintf(stderr, "panordp: RDPSND opened (%u Hz, %u ch, %u-bit)\n",
+                (unsigned)format->nSamplesPerSec, (unsigned)format->nChannels,
+                (unsigned)format->wBitsPerSample);
+    }
+    return TRUE;
+}
+
+static UINT32 rdpsnd_get_volume(rdpsndDevicePlugin *device) {
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!dev || !dev->app) {
+        return 0xFFFFFFFFu;
+    }
+    pthread_mutex_lock(&dev->app->audio_mu);
+    uint32_t v = rdp_audio_pct_to_vol(dev->app->rdpsnd_vol_pct, dev->app->rdpsnd_muted);
+    pthread_mutex_unlock(&dev->app->audio_mu);
+    return v;
+}
+
+static BOOL rdpsnd_set_volume(rdpsndDevicePlugin *device, UINT32 value) {
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!dev || !dev->app) {
+        return FALSE;
+    }
+    app_t *app = dev->app;
+    bool muted = false;
+    uint8_t pct = rdp_audio_vol_to_pct(value, &muted);
+    pthread_mutex_lock(&app->audio_mu);
+    app->rdpsnd_vol_pct = pct;
+    app->rdpsnd_muted = muted;
+    pthread_mutex_unlock(&app->audio_mu);
+
+    if (app->audio_active) {
+        pthread_mutex_lock(&app->tnp_mu);
+        (void)tnp_audio_set_playback_vol(&app->audio, pct, muted, 500);
+        pthread_mutex_unlock(&app->tnp_mu);
+    }
+    return TRUE;
+}
+
+static UINT rdpsnd_play_common(app_t *app, const AUDIO_FORMAT *fmt, const BYTE *data, size_t size) {
+    if (!app || !data || size == 0u || !fmt) {
+        return 0u;
+    }
+    unsigned ch = (fmt->nChannels == 2u) ? 2u : 1u;
+    uint32_t rate = fmt->nSamplesPerSec;
+    size_t fbytes = ch * sizeof(int16_t);
+    if (rate == 0u || size < fbytes) {
+        return 0u;
+    }
+    size_t total_frames = size / fbytes;
+
+    pthread_mutex_lock(&app->audio_mu);
+    app->rdpsnd_pkts++;
+    bool active = app->audio_active;
+    pthread_mutex_unlock(&app->audio_mu);
+
+    if (!active) {
+        return (UINT)((total_frames * 1000u) / rate);
+    }
+
+    size_t off = 0u;
+    while (off < total_frames) {
+        size_t chunk = total_frames - off;
+        if (chunk > 1024u) chunk = 1024u;
+        int16_t pcm_in[2048];
+        int16_t mono_out[2048];
+        int8_t s8[2048];
+        memcpy(pcm_in, data + off * fbytes, chunk * fbytes);
+
+        pthread_mutex_lock(&app->audio_mu);
+        size_t n_mono = rdp_audio_resample_to_mono_s16(
+            &app->tx_rs, pcm_in, chunk, ch, rate, app->opts.audio_rate,
+            mono_out, 2048u);
+        size_t n_s8 = tnp_audio_s16_to_s8(mono_out, n_mono, 1u, s8, &app->audio.tx_err_state);
+        pthread_mutex_unlock(&app->audio_mu);
+
+        audio_tx_push(app, s8, n_s8);
+        off += chunk;
+    }
+
+    pthread_mutex_lock(&app->audio_mu);
+    size_t q = app->audio_tx_count;
+    pthread_mutex_unlock(&app->audio_mu);
+    uint32_t out_rate = app->opts.audio_rate ? app->opts.audio_rate : TNP_AUDIO_DEFAULT_RATE;
+    return (UINT)((q * 1000u) / out_rate);
+}
+
+static UINT rdpsnd_play(rdpsndDevicePlugin *device, const BYTE *data, size_t size) {
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!dev || !dev->app) {
+        return 0u;
+    }
+    pthread_mutex_lock(&dev->app->audio_mu);
+    AUDIO_FORMAT fmt = dev->app->rdpsnd_fmt;
+    pthread_mutex_unlock(&dev->app->audio_mu);
+    return rdpsnd_play_common(dev->app, &fmt, data, size);
+}
+
+static UINT rdpsnd_play_ex(rdpsndDevicePlugin *device, const AUDIO_FORMAT *format,
+                           const BYTE *data, size_t size) {
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!dev || !dev->app) {
+        return 0u;
+    }
+    if (format && pano_pcm_format_ok(format)) {
+        return rdpsnd_play_common(dev->app, format, data, size);
+    }
+    return rdpsnd_play(device, data, size);
+}
+
+static void rdpsnd_close(rdpsndDevicePlugin *device) {
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)device;
+    if (!dev || !dev->app) {
+        return;
+    }
+    pthread_mutex_lock(&dev->app->audio_mu);
+    dev->app->rdpsnd_open = false;
+    pthread_mutex_unlock(&dev->app->audio_mu);
+    update_g1_audio_stream(dev->app);
+}
+
+static void rdpsnd_free(rdpsndDevicePlugin *device) {
+    free(device);
+}
+
+static UINT VCAPITYPE pano_rdpsnd_subsystem_entry(PFREERDP_RDPSND_DEVICE_ENTRY_POINTS pEntryPoints) {
+    if (!pEntryPoints || !pEntryPoints->pRegisterRdpsndDevice) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    rdpContext *rctx = freerdp_rdpsnd_get_context(pEntryPoints->rdpsnd);
+    app_t *app = rctx ? ((pano_rdp_ctx_t *)rctx)->app : NULL;
+    pano_rdpsnd_device_t *dev = (pano_rdpsnd_device_t *)calloc(1u, sizeof(*dev));
+    if (!dev) {
+        return CHANNEL_RC_NO_MEMORY;
+    }
+    dev->app = app;
+    dev->iface.FormatSupported = rdpsnd_fmt_supported;
+    dev->iface.DefaultFormat = rdpsnd_default_format;
+    dev->iface.Open = rdpsnd_open;
+    dev->iface.GetVolume = rdpsnd_get_volume;
+    dev->iface.SetVolume = rdpsnd_set_volume;
+    dev->iface.Play = rdpsnd_play;
+    dev->iface.PlayEx = rdpsnd_play_ex;
+    dev->iface.Close = rdpsnd_close;
+    dev->iface.Free = rdpsnd_free;
+
+    if (app) {
+        pthread_mutex_lock(&app->audio_mu);
+        app->rdpsnd_loaded = true;
+        pthread_mutex_unlock(&app->audio_mu);
+        if (app->opts.verbose) {
+            fprintf(stderr, "panordp: loaded custom RDPSND subsystem 'pano'\n");
+        }
+    }
+    pEntryPoints->pRegisterRdpsndDevice(pEntryPoints->rdpsnd, &dev->iface);
+    return CHANNEL_RC_OK;
+}
+
+static BOOL audin_fmt_supported(IAudinDevice *devplugin, const AUDIO_FORMAT *format) {
+    (void)devplugin;
+    return pano_pcm_format_ok(format);
+}
+
+static UINT audin_set_format(IAudinDevice *devplugin, const AUDIO_FORMAT *format,
+                             UINT32 frames_per_packet) {
+    pano_audin_device_t *dev = (pano_audin_device_t *)devplugin;
+    if (!dev || !dev->app || !pano_pcm_format_ok(format)) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    pthread_mutex_lock(&dev->app->audio_mu);
+    dev->app->audin_fmt = *format;
+    dev->app->audin_frames_per_pkt = frames_per_packet ? frames_per_packet
+                                                         : (format->nSamplesPerSec / 50u);
+    pthread_mutex_unlock(&dev->app->audio_mu);
+    return CHANNEL_RC_OK;
+}
+
+static UINT audin_open(IAudinDevice *devplugin, AudinReceive receive, void *user_data) {
+    pano_audin_device_t *dev = (pano_audin_device_t *)devplugin;
+    if (!dev || !dev->app) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    app_t *app = dev->app;
+    pthread_mutex_lock(&app->audio_mu);
+    app->audin_receive = receive;
+    app->audin_userdata = user_data;
+    app->audin_stage_samples = 0u;
+    rdp_audio_resampler_reset(&app->rx_rs);
+    app->audin_open = true;
+    pthread_mutex_unlock(&app->audio_mu);
+    update_g1_audio_stream(app);
+    if (app->opts.verbose) {
+        fprintf(stderr, "panordp: AUDIN opened\n");
+    }
+    return CHANNEL_RC_OK;
+}
+
+static UINT audin_close(IAudinDevice *devplugin) {
+    pano_audin_device_t *dev = (pano_audin_device_t *)devplugin;
+    if (!dev || !dev->app) {
+        return CHANNEL_RC_OK;
+    }
+    app_t *app = dev->app;
+    pthread_mutex_lock(&app->audio_mu);
+    app->audin_open = false;
+    app->audin_receive = NULL;
+    app->audin_userdata = NULL;
+    app->audin_stage_samples = 0u;
+    pthread_mutex_unlock(&app->audio_mu);
+    update_g1_audio_stream(app);
+    return CHANNEL_RC_OK;
+}
+
+static UINT audin_free(IAudinDevice *devplugin) {
+    free(devplugin);
+    return CHANNEL_RC_OK;
+}
+
+static UINT VCAPITYPE pano_audin_subsystem_entry(PFREERDP_AUDIN_DEVICE_ENTRY_POINTS pEntryPoints) {
+    if (!pEntryPoints || !pEntryPoints->pRegisterAudinDevice) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    rdpContext *rctx = pEntryPoints->rdpcontext;
+    app_t *app = rctx ? ((pano_rdp_ctx_t *)rctx)->app : NULL;
+    pano_audin_device_t *dev = (pano_audin_device_t *)calloc(1u, sizeof(*dev));
+    if (!dev) {
+        return CHANNEL_RC_NO_MEMORY;
+    }
+    dev->app = app;
+    dev->iface.FormatSupported = audin_fmt_supported;
+    dev->iface.SetFormat = audin_set_format;
+    dev->iface.Open = audin_open;
+    dev->iface.Close = audin_close;
+    dev->iface.Free = audin_free;
+
+    if (app) {
+        pthread_mutex_lock(&app->audio_mu);
+        app->audin_loaded = true;
+        pthread_mutex_unlock(&app->audio_mu);
+        if (app->opts.verbose) {
+            fprintf(stderr, "panordp: loaded custom AUDIN subsystem 'pano'\n");
+        }
+    }
+    return pEntryPoints->pRegisterAudinDevice(pEntryPoints->plugin, &dev->iface);
+}
+
+static PVIRTUALCHANNELENTRY pano_addin_provider(LPCSTR pszName, LPCSTR pszSubsystem,
+                                                LPCSTR pszType, DWORD dwFlags) {
+    if (pszName && pszSubsystem) {
+        if (strcmp(pszName, "rdpsnd") == 0 && strcmp(pszSubsystem, "pano") == 0) {
+            return (PVIRTUALCHANNELENTRY)(void *)pano_rdpsnd_subsystem_entry;
+        }
+        if (strcmp(pszName, "audin") == 0 && strcmp(pszSubsystem, "pano") == 0) {
+            return (PVIRTUALCHANNELENTRY)(void *)pano_audin_subsystem_entry;
+        }
+    }
+    return freerdp_channels_load_static_addin_entry(pszName, pszSubsystem, pszType, dwFlags);
+}
+
 static void shutdown_hardware(app_t *app) {
+    stop_pipewire_bridge(app);
+    if (app->audio_active) {
+        pthread_mutex_lock(&app->tnp_mu);
+        (void)tnp_audio_set_stream(&app->audio, false, false, 300);
+        tnp_audio_shutdown(&app->audio);
+        pthread_mutex_unlock(&app->tnp_mu);
+        app->audio_active = false;
+    }
     if (app->usb_active) {
         tnp_usb_shutdown(&app->usb);
         app->usb_active = false;
@@ -857,7 +1644,8 @@ static void shutdown_hardware(app_t *app) {
     app->disp_fb_cap_px = 0u;
 }
 
-static int run_rdp_session(app_t *app, const char *host, uint16_t port, const char *password) {
+static int run_rdp_session(app_t *app, const char *host, uint16_t port,
+                           const char *password, const char *argv0) {
     freerdp *instance = freerdp_new();
     if (!instance) {
         fprintf(stderr, "panordp: freerdp_new() failed\n");
@@ -887,6 +1675,11 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
     app->orig_end_paint = NULL;
     app->orig_desktop_resize = NULL;
 
+    bool use_rdp_audio = (app->opts.audio_mode == PANO_AUD_MODE_AUTO ||
+                          app->opts.audio_mode == PANO_AUD_MODE_RDP);
+    bool use_pw_audio = (app->opts.audio_mode == PANO_AUD_MODE_PIPEWIRE);
+    bool use_audin = use_rdp_audio && !app->opts.no_mic;
+
     rdpSettings *s = instance->context->settings;
     if (!freerdp_settings_set_string(s, FreeRDP_ServerHostname, host) ||
         !freerdp_settings_set_uint32(s, FreeRDP_ServerPort, port) ||
@@ -902,8 +1695,8 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
         !freerdp_settings_set_bool(s, FreeRDP_GfxSmallCache, TRUE) ||
         !freerdp_settings_set_bool(s, FreeRDP_GfxProgressive, TRUE) ||
         !freerdp_settings_set_uint32(s, FreeRDP_LargePointerFlag, LARGE_POINTER_FLAG_96x96) ||
-        !freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, FALSE) ||
-        !freerdp_settings_set_bool(s, FreeRDP_AudioCapture, FALSE) ||
+        !freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, use_rdp_audio) ||
+        !freerdp_settings_set_bool(s, FreeRDP_AudioCapture, use_audin) ||
         !freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, !app->opts.no_nla) ||
         !freerdp_settings_set_bool(s, FreeRDP_TlsSecurity, TRUE) ||
         !freerdp_settings_set_bool(s, FreeRDP_RdpSecurity, TRUE) ||
@@ -928,6 +1721,21 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
         (void)freerdp_settings_set_string(s, FreeRDP_Password, password);
     }
 
+    if (use_rdp_audio) {
+        const char *rdpsnd_args[2] = { "rdpsnd", "sys:pano" };
+        (void)freerdp_client_add_static_channel(s, 2u, rdpsnd_args);
+        if (use_audin) {
+            const char *audin_args[2] = { "audin", "sys:pano" };
+            (void)freerdp_client_add_dynamic_channel(s, 2u, audin_args);
+        }
+    } else {
+        (void)freerdp_client_del_static_channel(s, "rdpsnd");
+    }
+
+    if (use_pw_audio && app->audio_active) {
+        start_pipewire_bridge(app, argv0);
+    }
+
     if (app->opts.verbose) {
         fprintf(stderr, "panordp: connecting to %s:%u (nla=%d gfx=%d cert_ignore=%d tofu=%d)...\n",
                 host, (unsigned)port,
@@ -948,6 +1756,7 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
     int rc = 0;
     uint64_t start_ms = tnp_monotonic_ms();
     uint64_t last_usb_ms = start_ms;
+    uint64_t last_audio_ms = start_ms;
 
     while (!g_stop && !app->irq_exit && !freerdp_shall_disconnect_context(instance->context)) {
         uint64_t now = tnp_monotonic_ms();
@@ -1002,6 +1811,28 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
             }
         }
 
+        if (app->audio_listen_fd >= 0 || app->audio_client_fd >= 0) {
+            struct pollfd apfds[2];
+            nfds_t anfds = 0u;
+            int li = -1, ci = -1;
+            if (app->audio_listen_fd >= 0) {
+                li = (int)anfds;
+                apfds[anfds++] = (struct pollfd){ .fd = app->audio_listen_fd, .events = POLLIN, .revents = 0 };
+            }
+            if (app->audio_client_fd >= 0) {
+                ci = (int)anfds;
+                apfds[anfds++] = (struct pollfd){ .fd = app->audio_client_fd, .events = POLLIN, .revents = 0 };
+            }
+            if (poll(apfds, anfds, 0) > 0) {
+                if (li >= 0 && (apfds[li].revents & POLLIN)) {
+                    handle_audio_accept(app);
+                }
+                if (ci >= 0 && (apfds[ci].revents & (POLLIN | POLLERR | POLLHUP))) {
+                    handle_audio_ipc_rx(app);
+                }
+            }
+        }
+
         now = tnp_monotonic_ms();
         if (app->usb_active && (now - last_usb_ms) >= 4u) {
             last_usb_ms = now;
@@ -1009,16 +1840,39 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
             (void)tnp_usb_poll_hid(&app->usb, on_usb_input, app, 200);
             pthread_mutex_unlock(&app->tnp_mu);
         }
+        if (app->audio_active && (now - last_audio_ms) >= 10u) {
+            last_audio_ms = now;
+            audio_tick(app);
+        }
+    }
+
+    if (app->audio_active) {
+        pthread_mutex_lock(&app->audio_mu);
+        app->rdpsnd_open = false;
+        app->audin_open = false;
+        app->audio_tx_head = app->audio_tx_tail = app->audio_tx_count = 0u;
+        pthread_mutex_unlock(&app->audio_mu);
+        update_g1_audio_stream(app);
     }
 
     if (app->opts.verbose) {
         fprintf(stderr,
-                "panordp: session ended frames=%lu rects=%lu vdc_flushes=%lu vdc_err=%lu pointers=%lu\n",
+                "panordp: session ended frames=%lu rects=%lu vdc_flushes=%lu vdc_err=%lu pointers=%lu "
+                "aud_tx=%lu aud_rx=%lu aud_und=%lu aud_ovf=%lu rdpsnd_pkts=%lu audin_pkts=%lu "
+                "rdpsnd_loaded=%d audin_loaded=%d\n",
                 (unsigned long)app->frames_rx,
                 (unsigned long)app->rects_flushed,
                 (unsigned long)app->vdc_flushes,
                 (unsigned long)app->vdc_errors,
-                (unsigned long)app->pointer_updates);
+                (unsigned long)app->pointer_updates,
+                (unsigned long)app->audio.tx_packets,
+                (unsigned long)app->audio.rx_packets,
+                (unsigned long)app->audio.tx_underruns,
+                (unsigned long)app->audio.tx_overflows,
+                (unsigned long)app->rdpsnd_pkts,
+                (unsigned long)app->audin_pkts,
+                app->rdpsnd_loaded ? 1 : 0,
+                app->audin_loaded ? 1 : 0);
     }
 
     freerdp_disconnect(instance);
@@ -1031,6 +1885,12 @@ static int run_rdp_session(app_t *app, const char *host, uint16_t port, const ch
 int main(int argc, char **argv) {
     app_t app;
     memset(&app, 0, sizeof(app));
+    app.audio_listen_fd = -1;
+    app.audio_client_fd = -1;
+    app.audio_pid = -1;
+    app.rdpsnd_vol_pct = 100u;
+    app.opts.audio_mode = PANO_AUD_MODE_AUTO;
+    app.opts.audio_rate = TNP_AUDIO_DEFAULT_RATE;
     app.opts.pano_ip = getenv("PANO_IP");
     const char *env_tp = getenv("PANO_TNP_PORT");
     app.opts.tnp_port = (env_tp && *env_tp) ? (uint16_t)atoi(env_tp) : TNP_STREAM_PORT;
@@ -1077,6 +1937,27 @@ int main(int argc, char **argv) {
             app.opts.no_hw_cursor = true;
         } else if (strcmp(argv[i], "--no-hardware") == 0) {
             app.opts.no_hardware = true;
+        } else if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (strcmp(m, "auto") == 0)          app.opts.audio_mode = PANO_AUD_MODE_AUTO;
+            else if (strcmp(m, "rdp") == 0)      app.opts.audio_mode = PANO_AUD_MODE_RDP;
+            else if (strcmp(m, "pipewire") == 0) app.opts.audio_mode = PANO_AUD_MODE_PIPEWIRE;
+            else if (strcmp(m, "none") == 0)     app.opts.audio_mode = PANO_AUD_MODE_NONE;
+            else {
+                fprintf(stderr, "panordp: invalid --audio mode '%s'\n", m);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--no-audio") == 0) {
+            app.opts.audio_mode = PANO_AUD_MODE_NONE;
+        } else if (strcmp(argv[i], "--no-mic") == 0) {
+            app.opts.no_mic = true;
+        } else if (strcmp(argv[i], "--audio-rate") == 0 && i + 1 < argc) {
+            int r = atoi(argv[++i]);
+            if (r > 0) app.opts.audio_rate = (uint32_t)r;
+        } else if (strcmp(argv[i], "--audio-socket") == 0 && i + 1 < argc) {
+            app.opts.audio_socket = argv[++i];
+        } else if (strcmp(argv[i], "--audio-bin") == 0 && i + 1 < argc) {
+            app.opts.audio_bin = argv[++i];
         } else if (strcmp(argv[i], "--reconnect") == 0 && i + 1 < argc) {
             app.opts.reconnect_sec = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
@@ -1120,7 +2001,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
+    freerdp_register_addin_provider(pano_addin_provider, 0);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1133,9 +2014,11 @@ int main(int argc, char **argv) {
     pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&app.tnp_mu, &mattr);
     pthread_mutexattr_destroy(&mattr);
+    pthread_mutex_init(&app.audio_mu, NULL);
 
     if (init_hardware(&app) < 0) {
         shutdown_hardware(&app);
+        pthread_mutex_destroy(&app.audio_mu);
         pthread_mutex_destroy(&app.tnp_mu);
         memset(password, 0, sizeof(password));
         return 1;
@@ -1143,7 +2026,7 @@ int main(int argc, char **argv) {
 
     int exit_code = 0;
     for (;;) {
-        int rc = run_rdp_session(&app, host, port, password);
+        int rc = run_rdp_session(&app, host, port, password, argv[0]);
         if (rc < 0 && app.opts.reconnect_sec <= 0) {
             exit_code = 1;
             break;
@@ -1164,6 +2047,7 @@ int main(int argc, char **argv) {
     }
 
     shutdown_hardware(&app);
+    pthread_mutex_destroy(&app.audio_mu);
     pthread_mutex_destroy(&app.tnp_mu);
     memset(password, 0, sizeof(password));
     return exit_code;

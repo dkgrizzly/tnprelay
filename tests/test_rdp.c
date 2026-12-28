@@ -1,7 +1,9 @@
+#include "../src/panordp/audio.h"
 #include "../src/panordp/keymap.h"
 #include "../src/panordp/util.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,12 +151,87 @@ static void test_pointer_crop(void) {
     printf("  test_pointer_crop: OK\n");
 }
 
+static void test_audio_helpers(void) {
+    bool muted = false;
+    assert(rdp_audio_vol_to_pct(0u, &muted) == 0u && muted);
+    assert(rdp_audio_vol_to_pct(0xFFFFFFFFu, &muted) == 100u && !muted);
+    assert(rdp_audio_vol_to_pct(0x80008000u, &muted) == 50u && !muted);
+    assert(rdp_audio_pct_to_vol(0u, false) == 0u);
+    assert(rdp_audio_pct_to_vol(100u, true) == 0u);
+    assert(rdp_audio_pct_to_vol(100u, false) == 0xFFFFFFFFu);
+
+    /* Exact mono passthrough */
+    rdp_audio_resampler_t rs;
+    rdp_audio_resampler_reset(&rs);
+    int16_t mono_in[4] = { 100, -200, 300, -400 };
+    int16_t mono_out[4] = { 0 };
+    assert(rdp_audio_resample_to_mono_s16(&rs, mono_in, 4u, 1u, 48000u, 48000u, mono_out, 4u) == 4u);
+    assert(memcmp(mono_in, mono_out, sizeof(mono_in)) == 0);
+
+    /* Stereo -> mono downmix at same rate */
+    rdp_audio_resampler_reset(&rs);
+    int16_t stereo_in[4] = { 1000, 3000, -2000, 2000 };
+    assert(rdp_audio_resample_to_mono_s16(&rs, stereo_in, 2u, 2u, 48000u, 48000u, mono_out, 4u) == 2u);
+    assert(mono_out[0] == 2000 && mono_out[1] == 0);
+
+    /* 44100 Hz stereo -> 48000 Hz mono 440 Hz sine wave */
+    const double pi = 3.14159265358979323846;
+    const size_t n_in = 4410u; /* 0.1 s */
+    int16_t st44[4410u * 2u];
+    for (size_t i = 0; i < n_in; i++) {
+        int16_t s = (int16_t)llround(20000.0 * sin(2.0 * pi * 440.0 * (double)i / 44100.0));
+        st44[i * 2u] = s;
+        st44[i * 2u + 1u] = s;
+    }
+    int16_t out48[6000u];
+    rdp_audio_resampler_reset(&rs);
+    size_t n_out = rdp_audio_resample_to_mono_s16(&rs, st44, n_in, 2u, 44100u, 48000u, out48, 6000u);
+    assert(n_out >= 4795u && n_out <= 4805u);
+
+    /* DFT peak check at 440 Hz and amplitude preservation */
+    double re = 0.0, im = 0.0, max_abs = 0.0;
+    for (size_t i = 0; i < n_out; i++) {
+        double a = fabs((double)out48[i]);
+        if (a > max_abs) max_abs = a;
+        double ang = 2.0 * pi * 440.0 * (double)i / 48000.0;
+        re += (double)out48[i] * cos(ang);
+        im -= (double)out48[i] * sin(ang);
+    }
+    double mag440 = hypot(re, im) * 2.0 / (double)n_out;
+    assert(max_abs > 18000.0 && max_abs < 20500.0);
+    assert(mag440 > 18000.0);
+
+    /* Compare against off-frequency bins (340 Hz, 540 Hz) */
+    double re_off = 0.0, im_off = 0.0;
+    for (size_t i = 0; i < n_out; i++) {
+        double ang = 2.0 * pi * 540.0 * (double)i / 48000.0;
+        re_off += (double)out48[i] * cos(ang);
+        im_off -= (double)out48[i] * sin(ang);
+    }
+    double mag540 = hypot(re_off, im_off) * 2.0 / (double)n_out;
+    assert(mag440 > mag540 * 20.0);
+
+    /* 48000 Hz mono -> 16000 Hz stereo AUDIN expansion */
+    int16_t src48[4800u];
+    for (size_t i = 0; i < 4800u; i++) {
+        src48[i] = (int16_t)llround(12000.0 * sin(2.0 * pi * 440.0 * (double)i / 48000.0));
+    }
+    int16_t dst16[2000u * 2u];
+    rdp_audio_resampler_reset(&rs);
+    size_t n16 = rdp_audio_resample_mono_to_pcm(&rs, src48, 4800u, 48000u, 16000u, 2u, dst16, 2000u);
+    assert(n16 >= 1598u && n16 <= 1602u);
+    assert(dst16[0] == dst16[1] && dst16[100] == dst16[101]);
+
+    printf("  test_audio_helpers: OK\n");
+}
+
 int main(void) {
     printf("test_rdp:\n");
     test_keymap();
     test_host_spec();
     test_password_file();
     test_pointer_crop();
+    test_audio_helpers();
     printf("test_rdp: ALL PASSED\n");
     return 0;
 }
