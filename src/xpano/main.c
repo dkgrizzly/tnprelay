@@ -43,6 +43,10 @@ usage(const char *prog)
         "  --geometry <WxH>       Override EDID resolution (e.g. 1024x768, 1920x1080)\n"
         "  --no-hw-cursor         Disable EP5/0x3021 hardware cursor\n"
         "  --no-usb               Disable G1 ISP1760 USB HID polling\n"
+        "  --no-audio             Disable G1 WM8750BL / PipeWire audio relay\n"
+        "  --audio-rate <hz>      Audio sample rate: 48000, 44100, 22050, 8000 (default 48000)\n"
+        "  --audio-socket <path>  Override audio AF_UNIX SOCK_SEQPACKET socket path\n"
+        "  --audio-bin <path>     Override pano-audio helper binary path\n"
         "  --kbd-socket <path>    Override keyboard AF_UNIX datagram socket path\n"
         "  --ptr-socket <path>    Override pointer AF_UNIX datagram socket path\n"
         "  --no-hardware          Run headless without connecting to a Pano client\n"
@@ -125,8 +129,51 @@ print_log_tail(const char *log_path)
 }
 
 static bool
+detect_audio_bin(const char *argv0, char *out, size_t out_cap)
+{
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            if (strlen(exe) + 12 < PATH_MAX) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%s/pano-audio", exe);
+                if (file_exists(cand)) {
+                    snprintf(out, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+    if (argv0) {
+        const char *slash = strrchr(argv0, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - argv0);
+            if (dlen > 0 && dlen + 20 < PATH_MAX) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%.*s/pano-audio", (int)dlen, argv0);
+                if (file_exists(cand)) {
+                    snprintf(out, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+    }
+    if (file_exists("/usr/local/bin/pano-audio")) {
+        snprintf(out, out_cap, "/usr/local/bin/pano-audio");
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static bool
 write_xorg_conf(const char *conf_path, const char *ip, uint16_t port,
                 const char *geom, bool hw_cursor, bool usb_input,
+                bool audio_enable, uint32_t audio_rate, const char *audio_sock,
                 const char *kbd_sock, const char *ptr_sock, bool no_hardware)
 {
     FILE *fp = fopen(conf_path, "w");
@@ -180,6 +227,14 @@ write_xorg_conf(const char *conf_path, const char *ip, uint16_t port,
     }
     if (no_hardware) {
         fprintf(fp, "    Option \"NoHardware\" \"true\"\n");
+    }
+    fprintf(fp,
+        "    Option \"Audio\" \"%s\"\n"
+        "    Option \"AudioRate\" \"%u\"\n",
+        (audio_enable && !no_hardware) ? "true" : "false",
+        (unsigned)audio_rate);
+    if (audio_enable && !no_hardware && audio_sock && *audio_sock) {
+        fprintf(fp, "    Option \"AudioSocket\" \"%s\"\n", audio_sock);
     }
     fprintf(fp,
         "EndSection\n\n"
@@ -247,6 +302,10 @@ main(int argc, char **argv)
     bool xdmcp_broadcast = false;
     bool hw_cursor = true;
     bool usb_input = true;
+    bool audio_enable = true;
+    uint32_t audio_rate = 48000u;
+    const char *audio_sock = NULL;
+    const char *audio_bin = NULL;
     bool no_hardware = false;
     const char *kbd_sock = NULL;
     const char *ptr_sock = NULL;
@@ -284,6 +343,19 @@ main(int argc, char **argv)
             hw_cursor = false;
         } else if (strcmp(argv[i], "--no-usb") == 0) {
             usb_input = false;
+        } else if (strcmp(argv[i], "--no-audio") == 0) {
+            audio_enable = false;
+        } else if (strcmp(argv[i], "--audio-rate") == 0 && i + 1 < argc) {
+            int r = atoi(argv[++i]);
+            if (r != 48000 && r != 44100 && r != 22050 && r != 8000) {
+                fprintf(stderr, "Xpano: invalid --audio-rate '%s'\n", argv[i]);
+                return 2;
+            }
+            audio_rate = (uint32_t)r;
+        } else if (strcmp(argv[i], "--audio-socket") == 0 && i + 1 < argc) {
+            audio_sock = argv[++i];
+        } else if (strcmp(argv[i], "--audio-bin") == 0 && i + 1 < argc) {
+            audio_bin = argv[++i];
         } else if (strcmp(argv[i], "--kbd-socket") == 0 && i + 1 < argc) {
             kbd_sock = argv[++i];
         } else if (strcmp(argv[i], "--ptr-socket") == 0 && i + 1 < argc) {
@@ -335,15 +407,26 @@ main(int argc, char **argv)
     char default_log[128];
     char default_kbd_sock[128];
     char default_ptr_sock[128];
+    char default_audio_sock[128];
+    char detected_audio_bin[PATH_MAX];
     snprintf(conf_path, sizeof(conf_path), "/tmp/xpano-%ld.conf", (long)self);
     snprintf(conf_dir, sizeof(conf_dir), "/tmp/xpano-%ld-confdir", (long)self);
     snprintf(default_kbd_sock, sizeof(default_kbd_sock), "/tmp/xpano-%ld-kbd.sock", (long)self);
     snprintf(default_ptr_sock, sizeof(default_ptr_sock), "/tmp/xpano-%ld-ptr.sock", (long)self);
+    snprintf(default_audio_sock, sizeof(default_audio_sock), "/tmp/xpano-%ld-audio.sock", (long)self);
     if (!kbd_sock) {
         kbd_sock = default_kbd_sock;
     }
     if (!ptr_sock) {
         ptr_sock = default_ptr_sock;
+    }
+    if (!audio_sock) {
+        audio_sock = default_audio_sock;
+    }
+    if (audio_enable && !no_hardware && !audio_bin) {
+        if (detect_audio_bin(argv[0], detected_audio_bin, sizeof(detected_audio_bin))) {
+            audio_bin = detected_audio_bin;
+        }
     }
     if (!log_path) {
         snprintf(default_log, sizeof(default_log), "/tmp/xpano-%ld.log", (long)self);
@@ -355,6 +438,7 @@ main(int argc, char **argv)
         return 1;
     }
     if (!write_xorg_conf(conf_path, ip, port, geometry, hw_cursor, usb_input,
+                         audio_enable, audio_rate, audio_sock,
                          kbd_sock, ptr_sock, no_hardware)) {
         rmdir(conf_dir);
         return 1;
@@ -449,6 +533,7 @@ main(int argc, char **argv)
 
     int exit_code = 0;
     pid_t client_pid = -1;
+    pid_t audio_pid = -1;
 
     if (rlen <= 0) {
         fprintf(stderr, "Xpano: Xorg exited before reporting DISPLAY\n");
@@ -475,6 +560,31 @@ main(int argc, char **argv)
             log_path);
     fflush(stderr);
 
+    if (audio_enable && !no_hardware && audio_bin && *audio_bin) {
+        audio_pid = fork();
+        if (audio_pid == 0) {
+            char rate_str[16];
+            char node_prefix[96];
+            snprintf(rate_str, sizeof(rate_str), "%u", (unsigned)audio_rate);
+            snprintf(node_prefix, sizeof(node_prefix), "pano-%s", ip ? ip : "g1");
+            char *aargs[] = {
+                (char *)audio_bin,
+                (char *)"--socket",
+                (char *)audio_sock,
+                (char *)"--rate",
+                rate_str,
+                (char *)"--name",
+                node_prefix,
+                NULL,
+            };
+            execv(audio_bin, aargs);
+            fprintf(stderr, "Xpano: execv(%s) failed: %s\n", audio_bin, strerror(errno));
+            _exit(127);
+        } else if (audio_pid < 0) {
+            fprintf(stderr, "Xpano: warning: fork pano-audio failed: %s\n", strerror(errno));
+        }
+    }
+
     if (exec_cmd || exec_argv) {
         client_pid = fork();
         if (client_pid < 0) {
@@ -498,6 +608,7 @@ main(int argc, char **argv)
 
     bool xorg_alive = true;
     bool client_alive = (client_pid > 0);
+    bool audio_alive = (audio_pid > 0);
     while (!g_stop && xorg_alive) {
         int status = 0;
         pid_t w = waitpid(-1, &status, 0);
@@ -514,6 +625,12 @@ main(int argc, char **argv)
             } else if (WIFSIGNALED(status)) {
                 exit_code = 128 + WTERMSIG(status);
             }
+        } else if (audio_alive && w == audio_pid) {
+            audio_alive = false;
+            if (WIFEXITED(status)) {
+                fprintf(stderr, "Xpano: pano-audio exited (%d); continuing without PipeWire bridge\n",
+                        WEXITSTATUS(status));
+            }
         } else if (client_alive && w == client_pid) {
             client_alive = false;
             if (WIFEXITED(status)) {
@@ -525,6 +642,9 @@ main(int argc, char **argv)
         }
     }
 
+    if (audio_alive) {
+        terminate_child(audio_pid, "pano-audio");
+    }
     if (client_alive) {
         terminate_child(client_pid, "client");
     }
@@ -536,6 +656,7 @@ cleanup:
     unlink(conf_path);
     unlink(kbd_sock);
     unlink(ptr_sock);
+    unlink(audio_sock);
     rmdir(conf_dir);
     return exit_code;
 }

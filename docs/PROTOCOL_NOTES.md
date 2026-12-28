@@ -121,3 +121,30 @@ Dispatch is on `(byte[0] >> 4) & 0x0F`:
 ### G1 `usbInit()` Sequence (`progfpga_multiboot`)
 1. `EP0` `mem[0x00f0] = 0` (read back), then `mem[0x00f0] = 1` (read back) to release ISP1760 reset.
 2. `EP4` writes: `0x300 = 0` (`HW_MODE`), `0x134 = 0xffffffff`, `0x144 = 0xffffffff`, `0x154 = 0xffffffff`, `0x130 = 0`, `0x140 = 0`, `0x150 = 0`, `0x30c = 1` (`SW_RESET`).
+
+---
+
+## 3. Verified Stock G1 Audio Protocol (WM8750BL + Endpoint 3)
+
+Verified live against a stock **Pano Logic G1 Rev C** (`cfg[0x00] == 0x00050000`) by streaming test waveforms over EP3 and capturing analog Line-Out via FFT:
+
+### FPGA Audio Core (`0x4000..0x4005`)
+| Register | Default | Notes |
+| --- | --- | --- |
+| `0x4000` | `0x08000001` | Writable bits: `bit 31` (`RxEn`), `bit 30` (`TxEn`), `bit 27` (`I2S_EN`, **must be 1** for WM8750BL output), `bit 20` (gate/mute, keep `0`), `bit 0` (BCLK domain reset). |
+| `0x4002` | `0xCAFEBABE` | Unused legacy AC'97 CSR status on WM8750BL boards. |
+| `0x4003` | `0x00000000` | Writable mask `0x1F`: RX packet trigger (`9` → ~512 `S8` samples + 1 B seq trailer at 48 kHz). |
+| `0x4004` | `0xFFFF0000` | Read-and-clear status: `[31:16]` = exact TX samples clocked out since last read (`0xFFFF` sentinel immediately after reset); `bit 0` = TX FIFO overflow; `bit 1` = TX FIFO underrun. Write `1` to clear sticky flags. |
+| `0x4005` | `0x00000002` | Read-only. |
+
+### Endpoint 3 Wire Format
+- **TX (Host → G1):** Raw linear **signed 8-bit (`S8`) mono** PCM (`≤ 1024 B` per packet), driven identically to both L and R output jacks. Hardware TX FIFO capacity is ~8,192 bytes (target ~3,072 B fill).
+  - Verified @ 48 kHz (`WM8750 reg 0x08 = 0x001`): `440 Hz` sine → `440.0 Hz`, purity `1.000` on L & R.
+  - Verified @ 44.1 kHz (`WM8750 reg 0x08 = 0x023`): `440 Hz` buffer played at 44.1 kHz → `404.0 Hz`, purity `1.000`.
+- **RX (G1 → Host):** `N` linear **signed 8-bit (`S8`) mono** samples followed by 1 trailing 8-bit sequence counter byte (`pkt[len - 1]`). Observed packet sizes: `513 B` @ 48 kHz (`93.75 pkt/s`), `471–472 B` @ 44.1 kHz, `236–237 B` @ 22.05 kHz.
+  - **1-byte seq-only packets:** When the ADC stream is digitally silent or unarmed (e.g., `I2S_EN` set without BCLK reset + `RxEn`, or ALC suppressing input), the FPGA emits 1-byte EP3 RX packets containing only the incrementing sequence byte (`len == 1`).
+- **Full-duplex (`0x4000 = 0xC8000000`):** Verified live @ 48 kHz alongside PipeWire `pw-play` + `pw-record`: TX measured `440.0 Hz`, purity `1.000` on L & R while receiving `93.8 pkt/s` of live 513-byte EP3 RX packets.
+- **Idle/arm sequencing:** Perform a BCLK reset (`0x4000 = 1`, wait `15 ms`) before arming `RxEn`/`TxEn` (`TRIG = 9` when RX enabled, `IRQ = 1`). When both TX and RX are idle, write `0x4000 = 0`, `0x4003 = 0`, `0x4004 = 1` to avoid continuous 1-byte idle EP3 RX packets.
+- **WM8750BL I2C (`0x6000..0x6010`):** Slave addr `0x00340000`, `ctrl = 0x0020FF31`, data word = `((val9 & 0xFF) << 8) | ((val9 >> 8) & 1) | ((reg & 0x7F) << 1)`.
+  - Capture PGA notes: `0x00`/`0x01` (`LINVOL`/`RINVOL`) power up muted (`0x097`) and must be unmuted (`0x017`/`0x117`); `0x20`/`0x21` select `LINPUT1`/`RINPUT1` with +20 dB mic boost (`0x020`); `0x11 = 0x000` (ALC disabled), `0x14 = 0x000` (noise gate disabled), `0x18 = 0x040` (`HPSWEN=1`).
+  - PipeWire volume handling: `libspa-audioconvert` applies `SPA_PROP_volume`/`SPA_PROP_channelVolumes` in software (cubic curve), so `pano-audio` keeps WM8750BL digital gain at unity (`0 dB` / `100%`) and forwards only mute state (`0x05 = 0x008` DAC soft-mute / ADC mute) to avoid double attenuation.

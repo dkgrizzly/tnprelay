@@ -36,6 +36,8 @@
 #include "regionstr.h"
 #include "os.h"
 
+#include "tnp/audio.h"
+#include "tnp/audio_ipc.h"
 #include "tnp/input_ipc.h"
 #include "tnp/protocol.h"
 #include "tnp/session.h"
@@ -62,19 +64,25 @@ typedef enum {
     OPTION_USB_INPUT,
     OPTION_KBD_SOCKET,
     OPTION_PTR_SOCKET,
+    OPTION_AUDIO,
+    OPTION_AUDIO_RATE,
+    OPTION_AUDIO_SOCKET,
 } PanoOpts;
 
 static const OptionInfoRec PanoOptions[] = {
-    { OPTION_PANO_IP,     "PanoIP",     OPTV_STRING,  { 0 }, FALSE },
-    { OPTION_PANO_PORT,   "PanoPort",   OPTV_INTEGER, { 0 }, FALSE },
-    { OPTION_GEOMETRY,    "Geometry",   OPTV_STRING,  { 0 }, FALSE },
-    { OPTION_HW_CURSOR,   "HwCursor",   OPTV_BOOLEAN, { 0 }, FALSE },
-    { OPTION_FRAME_RATE,  "FrameRate",  OPTV_INTEGER, { 0 }, FALSE },
-    { OPTION_NO_HARDWARE, "NoHardware", OPTV_BOOLEAN, { 0 }, FALSE },
-    { OPTION_USB_INPUT,   "UsbInput",   OPTV_BOOLEAN, { 0 }, FALSE },
-    { OPTION_KBD_SOCKET,  "KbdSocket",  OPTV_STRING,  { 0 }, FALSE },
-    { OPTION_PTR_SOCKET,  "PtrSocket",  OPTV_STRING,  { 0 }, FALSE },
-    { -1,                 NULL,         OPTV_NONE,    { 0 }, FALSE },
+    { OPTION_PANO_IP,      "PanoIP",      OPTV_STRING,  { 0 }, FALSE },
+    { OPTION_PANO_PORT,    "PanoPort",    OPTV_INTEGER, { 0 }, FALSE },
+    { OPTION_GEOMETRY,     "Geometry",    OPTV_STRING,  { 0 }, FALSE },
+    { OPTION_HW_CURSOR,    "HwCursor",    OPTV_BOOLEAN, { 0 }, FALSE },
+    { OPTION_FRAME_RATE,   "FrameRate",   OPTV_INTEGER, { 0 }, FALSE },
+    { OPTION_NO_HARDWARE,  "NoHardware",  OPTV_BOOLEAN, { 0 }, FALSE },
+    { OPTION_USB_INPUT,    "UsbInput",    OPTV_BOOLEAN, { 0 }, FALSE },
+    { OPTION_KBD_SOCKET,   "KbdSocket",   OPTV_STRING,  { 0 }, FALSE },
+    { OPTION_PTR_SOCKET,   "PtrSocket",   OPTV_STRING,  { 0 }, FALSE },
+    { OPTION_AUDIO,        "Audio",       OPTV_BOOLEAN, { 0 }, FALSE },
+    { OPTION_AUDIO_RATE,   "AudioRate",   OPTV_INTEGER, { 0 }, FALSE },
+    { OPTION_AUDIO_SOCKET, "AudioSocket", OPTV_STRING,  { 0 }, FALSE },
+    { -1,                  NULL,          OPTV_NONE,    { 0 }, FALSE },
 };
 
 typedef struct {
@@ -126,6 +134,21 @@ typedef struct {
     struct sockaddr_un           ptr_addr;
     Bool                         have_kbd_addr;
     Bool                         have_ptr_addr;
+
+    Bool                         audio_enable;
+    Bool                         audio_active;
+    uint32_t                     audio_rate;
+    char                         audio_sock_path[108];
+    tnp_audio_t                  audio;
+    int                          audio_listen_fd;
+    int                          audio_client_fd;
+    OsTimerPtr                   audio_timer;
+    int8_t                       audio_tx_ring[32768];
+    size_t                       audio_tx_head;
+    size_t                       audio_tx_tail;
+    size_t                       audio_tx_count;
+    Bool                         audio_want_tx;
+    Bool                         audio_want_rx;
 } PanoRec, *PanoPtr;
 
 #define PANO_PTR(p) ((PanoPtr)((p)->driverPrivate))
@@ -436,6 +459,10 @@ PanoPreInit(ScrnInfoPtr pScrn, int flags)
     pPano->hw_cursor = TRUE;
     pPano->usb_input = TRUE;
     pPano->ipc_fd = -1;
+    pPano->audio_enable = TRUE;
+    pPano->audio_rate = TNP_AUDIO_DEFAULT_RATE;
+    pPano->audio_listen_fd = -1;
+    pPano->audio_client_fd = -1;
     pPano->port = TNP_STREAM_PORT;
     pPano->flush_ms = 16;
     tnp_session_init(&pPano->session);
@@ -526,6 +553,17 @@ PanoPreInit(ScrnInfoPtr pScrn, int flags)
         pPano->ptr_addr.sun_family = AF_UNIX;
         snprintf(pPano->ptr_addr.sun_path, sizeof(pPano->ptr_addr.sun_path), "%s", ptr_sock);
         pPano->have_ptr_addr = TRUE;
+    }
+    if (xf86GetOptValBool(pPano->options, OPTION_AUDIO, &opt_bool)) {
+        pPano->audio_enable = opt_bool;
+    }
+    int arate = 0;
+    if (xf86GetOptValInteger(pPano->options, OPTION_AUDIO_RATE, &arate) && arate > 0) {
+        pPano->audio_rate = (uint32_t)arate;
+    }
+    const char *aud_sock = xf86GetOptValString(pPano->options, OPTION_AUDIO_SOCKET);
+    if (aud_sock && *aud_sock && strlen(aud_sock) < sizeof(pPano->audio_sock_path)) {
+        snprintf(pPano->audio_sock_path, sizeof(pPano->audio_sock_path), "%s", aud_sock);
     }
 
     int fps = PANO_DEFAULT_FPS;
@@ -1012,6 +1050,269 @@ PanoLogUsbSlots(ScrnInfoPtr pScrn)
     }
 }
 
+static void
+PanoAudioTxPush(PanoPtr pPano, const int8_t *samples, size_t n)
+{
+    size_t cap = sizeof(pPano->audio_tx_ring);
+    for (size_t i = 0; i < n; i++) {
+        if (pPano->audio_tx_count >= cap) {
+            pPano->audio_tx_tail = (pPano->audio_tx_tail + 1u) % cap;
+            pPano->audio_tx_count--;
+        }
+        pPano->audio_tx_ring[pPano->audio_tx_head] = samples[i];
+        pPano->audio_tx_head = (pPano->audio_tx_head + 1u) % cap;
+        pPano->audio_tx_count++;
+    }
+}
+
+static size_t
+PanoAudioTxPop(PanoPtr pPano, int8_t *out, size_t max_n)
+{
+    size_t cap = sizeof(pPano->audio_tx_ring);
+    size_t n = (pPano->audio_tx_count < max_n) ? pPano->audio_tx_count : max_n;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = pPano->audio_tx_ring[pPano->audio_tx_tail];
+        pPano->audio_tx_tail = (pPano->audio_tx_tail + 1u) % cap;
+        pPano->audio_tx_count--;
+    }
+    return n;
+}
+
+static void
+PanoAudioCloseClient(PanoPtr pPano)
+{
+    if (pPano->audio_client_fd >= 0) {
+        RemoveNotifyFd(pPano->audio_client_fd);
+        close(pPano->audio_client_fd);
+        pPano->audio_client_fd = -1;
+    }
+    pPano->audio_want_tx = FALSE;
+    pPano->audio_want_rx = FALSE;
+    pPano->audio_tx_head = 0u;
+    pPano->audio_tx_tail = 0u;
+    pPano->audio_tx_count = 0u;
+    if (pPano->audio_active && pPano->session_open) {
+        pthread_mutex_lock(&pPano->tnp_lock);
+        if (pPano->session_open) {
+            (void)tnp_audio_set_stream(&pPano->audio, false, false, 500);
+        }
+        pthread_mutex_unlock(&pPano->tnp_lock);
+    }
+}
+
+static void
+PanoAudioClientFd(int fd, int ready, void *data)
+{
+    ScrnInfoPtr pScrn = (ScrnInfoPtr)data;
+    PanoPtr pPano = PANO_PTR(pScrn);
+    (void)ready;
+    if (!pPano || fd != pPano->audio_client_fd) {
+        return;
+    }
+
+    uint8_t buf[sizeof(pano_audio_msg_hdr_t) + PANO_AUDIO_IPC_MAX_PAYLOAD];
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+            }
+            PanoAudioCloseClient(pPano);
+            break;
+        }
+        if (n == 0) {
+            PanoAudioCloseClient(pPano);
+            break;
+        }
+        if ((size_t)n < sizeof(pano_audio_msg_hdr_t)) {
+            continue;
+        }
+        pano_audio_msg_hdr_t hdr;
+        memcpy(&hdr, buf, sizeof(hdr));
+        if (!pano_audio_hdr_valid(&hdr, (size_t)n)) {
+            continue;
+        }
+        const uint8_t *pay = buf + sizeof(hdr);
+
+        switch (hdr.type) {
+        case PANO_AUD_MSG_PLAYBACK: {
+            unsigned ch = hdr.arg0 ? (unsigned)hdr.arg0 : 2u;
+            size_t frame_bytes = ch * sizeof(int16_t);
+            if (frame_bytes == 0u || hdr.payload_len < frame_bytes) {
+                break;
+            }
+            size_t nframes = hdr.payload_len / frame_bytes;
+            if (nframes > 2048u) {
+                nframes = 2048u;
+            }
+            int16_t pcm[4096];
+            int8_t s8[2048];
+            memcpy(pcm, pay, nframes * frame_bytes);
+            size_t ns = tnp_audio_s16_to_s8(pcm, nframes, ch, s8, &pPano->audio.tx_err_state);
+            PanoAudioTxPush(pPano, s8, ns);
+            break;
+        }
+        case PANO_AUD_MSG_STREAM_CTL: {
+            Bool tx = (hdr.arg0 != 0u);
+            Bool rx = (hdr.arg1 != 0u);
+            pPano->audio_want_tx = tx;
+            pPano->audio_want_rx = rx;
+            if (!tx) {
+                pPano->audio_tx_head = 0u;
+                pPano->audio_tx_tail = 0u;
+                pPano->audio_tx_count = 0u;
+            }
+            if (pPano->audio_active && pPano->session_open) {
+                unsigned long tx_pkts = 0ul, rx_pkts = 0ul;
+                pthread_mutex_lock(&pPano->tnp_lock);
+                if (pPano->session_open) {
+                    (void)tnp_audio_set_stream(&pPano->audio, tx, rx, 500);
+                    tx_pkts = (unsigned long)pPano->audio.tx_packets;
+                    rx_pkts = (unsigned long)pPano->audio.rx_packets;
+                }
+                pthread_mutex_unlock(&pPano->tnp_lock);
+                xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                           "Audio stream: tx=%d rx=%d (tx_pkts=%lu rx_pkts=%lu)\n",
+                           tx ? 1 : 0, rx ? 1 : 0, tx_pkts, rx_pkts);
+            }
+            break;
+        }
+        case PANO_AUD_MSG_VOL_CTL: {
+            uint8_t dir = hdr.arg0;
+            uint8_t pct = (hdr.arg1 > 100u) ? 100u : hdr.arg1;
+            bool muted = (hdr.flags != 0u);
+            if (pPano->audio_active && pPano->session_open) {
+                pthread_mutex_lock(&pPano->tnp_lock);
+                if (pPano->session_open) {
+                    if (dir == 0u) {
+                        (void)tnp_audio_set_playback_vol(&pPano->audio, pct, muted, 500);
+                    } else {
+                        (void)tnp_audio_set_capture_vol(&pPano->audio, pct, muted, 500);
+                    }
+                }
+                pthread_mutex_unlock(&pPano->tnp_lock);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+static void
+PanoAudioListenFd(int fd, int ready, void *data)
+{
+    ScrnInfoPtr pScrn = (ScrnInfoPtr)data;
+    PanoPtr pPano = PANO_PTR(pScrn);
+    (void)ready;
+    if (!pPano || fd != pPano->audio_listen_fd) {
+        return;
+    }
+
+    int cfd = accept(fd, NULL, NULL);
+    if (cfd < 0) {
+        return;
+    }
+    int fl = fcntl(cfd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+    }
+
+    if (pPano->audio_client_fd >= 0) {
+        PanoAudioCloseClient(pPano);
+    }
+    pPano->audio_client_fd = cfd;
+    SetNotifyFd(cfd, PanoAudioClientFd, X_NOTIFY_READ, pScrn);
+
+    pano_audio_hello_t hello = {
+        .sample_rate = pPano->audio_rate,
+        .tx_channels = 2u,
+        .rx_channels = 1u,
+        .reserved = 0u,
+    };
+    uint8_t msg[sizeof(pano_audio_msg_hdr_t) + sizeof(hello)];
+    size_t mlen = pano_audio_pack_msg(msg, sizeof(msg), PANO_AUD_MSG_HELLO,
+                                      0u, 0u, 0u, &hello, (uint32_t)sizeof(hello));
+    if (mlen > 0u) {
+        (void)send(cfd, msg, mlen, MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
+}
+
+static CARD32
+PanoAudioTimer(OsTimerPtr timer, CARD32 now, pointer arg)
+{
+    ScrnInfoPtr pScrn = (ScrnInfoPtr)arg;
+    PanoPtr pPano = PANO_PTR(pScrn);
+    (void)timer;
+    (void)now;
+    if (!pPano || !pPano->audio_active || !pPano->session_open) {
+        return 0;
+    }
+
+    int16_t rx_buf[2048];
+    size_t rx_n = 0u;
+    Bool irq_exit = FALSE;
+
+    pthread_mutex_lock(&pPano->tnp_lock);
+    if (pPano->session_open) {
+        if (pPano->audio.tx_enabled) {
+            (void)tnp_audio_poll_status(&pPano->audio, NULL, NULL, NULL, 200);
+            while (pPano->audio_tx_count > 0u &&
+                   pPano->audio.fifo_est_bytes < (int32_t)TNP_AUDIO_TX_TARGET_BYTES) {
+                int32_t room = (int32_t)TNP_AUDIO_TX_TARGET_BYTES - pPano->audio.fifo_est_bytes;
+                if (room > (int32_t)TNP_AUDIO_MAX_TX_PKT) {
+                    room = (int32_t)TNP_AUDIO_MAX_TX_PKT;
+                }
+                int8_t pkt[TNP_AUDIO_MAX_TX_PKT];
+                size_t got = PanoAudioTxPop(pPano, pkt, (size_t)room);
+                if (got == 0u) {
+                    break;
+                }
+                if (tnp_audio_send_s8(&pPano->audio, pkt, got, 250) < 0) {
+                    break;
+                }
+            }
+        }
+        if (pPano->audio.rx_enabled) {
+            for (int poll_i = 0; poll_i < 16; poll_i++) {
+                if (tnp_session_poll(&pPano->session, 0) <= 0) {
+                    break;
+                }
+            }
+            rx_n = tnp_audio_pop_rx(&pPano->audio, rx_buf, 2048u);
+        }
+        irq_exit = pPano->irq_exit_pending;
+    }
+    pthread_mutex_unlock(&pPano->tnp_lock);
+
+    if (rx_n > 0u && pPano->audio_client_fd >= 0) {
+        size_t off = 0u;
+        while (off < rx_n) {
+            size_t chunk = rx_n - off;
+            if (chunk > 1024u) {
+                chunk = 1024u;
+            }
+            uint8_t msg[sizeof(pano_audio_msg_hdr_t) + 2048u];
+            size_t mlen = pano_audio_pack_msg(msg, sizeof(msg), PANO_AUD_MSG_CAPTURE,
+                                              1u, 0u, 0u, rx_buf + off,
+                                              (uint32_t)(chunk * sizeof(int16_t)));
+            if (mlen > 0u) {
+                (void)send(pPano->audio_client_fd, msg, mlen, MSG_DONTWAIT | MSG_NOSIGNAL);
+            }
+            off += chunk;
+        }
+    }
+
+    if (irq_exit) {
+        xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                   "Pano button press IRQ received; exiting\n");
+        GiveUp(0);
+        return 0;
+    }
+    return 10; /* repeat every 10 ms */
+}
+
 static CARD32
 PanoUsbPollTimer(OsTimerPtr timer, CARD32 now, pointer arg)
 {
@@ -1179,6 +1480,53 @@ PanoScreenInit(ScreenPtr pScreen, int argc, char **argv)
                            strerror(errno));
             }
         }
+
+        if (pPano->audio_enable && pPano->audio_sock_path[0]) {
+            xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                       "Initializing G1 WM8750BL audio (EP3, %u Hz)...\n",
+                       (unsigned)pPano->audio_rate);
+            pthread_mutex_lock(&pPano->tnp_lock);
+            int arc = tnp_audio_init_g1(&pPano->audio, &pPano->session,
+                                        pPano->audio_rate, 1500);
+            int aerr = errno;
+            pthread_mutex_unlock(&pPano->tnp_lock);
+            if (arc == 0) {
+                int lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+                if (lfd >= 0) {
+                    struct sockaddr_un addr;
+                    memset(&addr, 0, sizeof(addr));
+                    addr.sun_family = AF_UNIX;
+                    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", pPano->audio_sock_path);
+                    unlink(pPano->audio_sock_path);
+                    if (bind(lfd, (const struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+                        listen(lfd, 2) == 0) {
+                        int fl = fcntl(lfd, F_GETFL, 0);
+                        if (fl >= 0) {
+                            (void)fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+                        }
+                        pPano->audio_listen_fd = lfd;
+                        pPano->audio_active = TRUE;
+                        SetNotifyFd(lfd, PanoAudioListenFd, X_NOTIFY_READ, pScrn);
+                        pPano->audio_timer = TimerSet(NULL, 0, 10, PanoAudioTimer, pScrn);
+                        xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                                   "Audio IPC listening on %s (%u Hz S8 mono EP3)\n",
+                                   pPano->audio_sock_path, (unsigned)pPano->audio_rate);
+                    } else {
+                        xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
+                                   "Audio IPC bind/listen %s failed (%s); disabling audio\n",
+                                   pPano->audio_sock_path, strerror(errno));
+                        close(lfd);
+                        pthread_mutex_lock(&pPano->tnp_lock);
+                        tnp_audio_shutdown(&pPano->audio);
+                        pthread_mutex_unlock(&pPano->tnp_lock);
+                    }
+                }
+            } else {
+                xf86DrvMsg(pScrn->scrnIndex, X_WARNING,
+                           "G1 audio init failed (%s); continuing without audio\n",
+                           strerror(aerr));
+            }
+        }
     }
 
     if (pPano->hw_cursor) {
@@ -1228,6 +1576,24 @@ PanoCloseScreen(ScreenPtr pScreen)
     PanoPtr pPano = PANO_PTR(pScrn);
 
     if (pPano) {
+        if (pPano->audio_timer) {
+            TimerCancel(pPano->audio_timer);
+            TimerFree(pPano->audio_timer);
+            pPano->audio_timer = NULL;
+        }
+        if (pPano->audio_client_fd >= 0) {
+            RemoveNotifyFd(pPano->audio_client_fd);
+            close(pPano->audio_client_fd);
+            pPano->audio_client_fd = -1;
+        }
+        if (pPano->audio_listen_fd >= 0) {
+            RemoveNotifyFd(pPano->audio_listen_fd);
+            close(pPano->audio_listen_fd);
+            pPano->audio_listen_fd = -1;
+            if (pPano->audio_sock_path[0]) {
+                unlink(pPano->audio_sock_path);
+            }
+        }
         if (pPano->usb_timer) {
             TimerCancel(pPano->usb_timer);
             TimerFree(pPano->usb_timer);
@@ -1242,6 +1608,10 @@ PanoCloseScreen(ScreenPtr pScreen)
             RemoveNotifyFd(tnp_session_fd(&pPano->session));
         }
         pthread_mutex_lock(&pPano->tnp_lock);
+        if (pPano->audio_active) {
+            tnp_audio_shutdown(&pPano->audio);
+            pPano->audio_active = FALSE;
+        }
         if (pPano->usb_active) {
             tnp_usb_shutdown(&pPano->usb);
             pPano->usb_active = FALSE;

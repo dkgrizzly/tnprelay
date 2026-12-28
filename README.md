@@ -16,7 +16,9 @@ Phase 1 (`libtnp`, `panod`, `panotest`, `panosim`) requires only a C11 compiler,
 `make all` also builds the Phase 2 `Xpano` Xorg DDX modules (`pano_drv.so`, `panoinput_drv.so`), which require:
 - The `third_party/xserver` submodule (`xorg-server-21.1.16` headers)
 - Build dependencies: `pkg-config`, `libpixman-1-dev`, and `x11proto-dev` (`xproto`)
+- Optional build dependency for `pano-audio` (PipeWire relay): `libpipewire-0.3-dev` (auto-detected via `pkg-config`)
 - Runtime dependency for `Xpano`: `xserver-xorg-core` (`/usr/lib/xorg/Xorg`)
+- Optional runtime dependency for `pano-audio`: `pipewire` plus a session manager (e.g. `wireplumber`). `Xpano` continues gracefully without audio if PipeWire is absent or `--no-audio` is passed.
 
 ```sh
 git submodule update --init --depth 1
@@ -64,6 +66,7 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 - **`Xpano` + `pano_drv.so` + `panoinput_drv.so`** (`src/xpano/`): Standalone Xorg video (`ABI_VIDEODRV_VERSION 25.2`, `HW_SKIP_CONSOLE`) and native XInput (`ABI_XINPUT_VERSION 24.4`) DDX drivers plus thin launcher wrapping `/usr/lib/xorg/Xorg` for stock Pano G1 clients:
   - **Milestone 1 (Video + HW Cursor):** Builds against `third_party/xserver` (`xorg-server-21.1.16`) and `src/xpano/xorg_compat/` headers. Negotiates EDID preferred mode (`--geometry` override, `1024x768` fallback), initializes G1 LPDDR + ICS307 + VDC 1.5, tracks dirty regions via Xorg `Damage`, encodes 24bpp tiles (`fill_rect`, solid RLE, 2-color, 4-color, general RLE) in ≤1400B UDP packets, and drives the native 32×32 ARGB/2-color hardware cursor via EP5 + `mem[0x3021]`.
   - **Milestone 2 (G1 USB HID Input):** `libtnp` (`src/libtnp/usb.c`) initializes the G1 ISP1760 USB host over EP4 (strictly guarded by `cfg[0x00] == TNP_BOARD_G1`, toggling `mem[0x00F0]` bit 0 only), recursively enumerates the 2-level G1 hub chain (internal hub → SMSC USB2513 Multi-TT hub) and downstream boot-protocol HID keyboards/mice with live hotplug scanning, and feeds `panoinput_drv.so` (`PanoKbd` / `PanoMouse`) over local `AF_UNIX` `SOCK_DGRAM` IPC (`include/tnp/input_ipc.h`). Disable with `--no-usb`.
+  - **Milestone 3 (G1 Audio ↔ PipeWire Relay):** `libtnp` (`src/libtnp/audio.c`) configures the G1 Wolfson WM8750BL codec over I2C (`0x00340000`) and performs full-duplex signed 8-bit (`S8`) mono PCM streaming over Endpoint 3 (`48 kHz` default; `44.1 / 22.05 / 8 kHz` supported, strictly guarded by `cfg[0x00] == TNP_BOARD_G1`), with 1st-order error-feedback noise-shaped `S16_LE` → `S8` playback conversion and hardware FIFO tracking (`mem[0x4004]`). The standalone `pano-audio` PipeWire bridge (`src/panoaudio/main.c`) connects over `AF_UNIX` `SOCK_SEQPACKET` IPC (`include/tnp/audio_ipc.h`) and exposes virtual `Audio/Sink` (`pano-<ip>-sink`, stereo `S16_LE`) and `Audio/Source` (`pano-<ip>-source`, mono `S16_LE`) nodes, using PipeWire software volume with WM8750BL hardware mute forwarding (`0x05` DAC soft-mute / ADC mute). Flags: `--no-audio`, `--audio-rate <48000|44100|22050|8000>`, `--audio-socket <path>`, `--audio-bin <path>`.
   - Session modes: `--exec <cmd>` (or `-- <argv...>`), `--xdmcp-query <host>`, `--xdmcp-broadcast`, or passive (`--display :N`).
 
 ```sh
@@ -80,14 +83,13 @@ sudo cp /etc/panologic/devices.conf.example /etc/panologic/devices.conf
 ./build/Xpano --no-hardware --geometry 800x600 --exec true
 ```
 
-## Phase 2 Roadmap
+## Roadmap
 
-- **Milestone 3:** TNP Audio (WM8750BL / EP3) <-> PipeWire relay.
 - Follow-up relays: `panovnc` and `panordp`, dispatched directly from `/etc/panologic/devices.conf`.
 
 ## Documentation
 
-- [`docs/PROTOCOL_NOTES.md`](docs/PROTOCOL_NOTES.md) — verified G1/G2 TNP register maps, I2C controller layout, G1 ISP1760 EP4 wire format, and current G2 DVI/USB status.
+- [`docs/PROTOCOL_NOTES.md`](docs/PROTOCOL_NOTES.md) — verified G1/G2 TNP register maps, I2C controller layout, G1 ISP1760 EP4 wire format, G1 WM8750BL/EP3 audio protocol, and current G2 DVI/USB status.
 
 ## License
 
