@@ -31,13 +31,27 @@ bool tnp_edid_parse_preferred(const uint8_t edid[128], tnp_video_timing_t *out);
 /* Clock synthesizer and VGA timing registers (opt-in on G2) */
 uint32_t tnp_calc_clk_synth(uint32_t freq_mhz);
 uint32_t tnp_lookup_clk_synth(uint32_t freq_mhz);
+uint32_t tnp_g2_calc_pixclk(uint32_t target_khz, uint32_t *actual_khz_out);
+bool tnp_video_clamp_timing(tnp_video_timing_t *t);
 bool tnp_video_preset_timing(uint16_t w, uint16_t h, tnp_video_timing_t *out);
 int  tnp_write_clk_synth(tnp_session_t *s, uint32_t setting, int timeout_ms);
 int  tnp_video_set_timing(tnp_session_t *s, const tnp_video_timing_t *t, int timeout_ms);
 
+/* Board-aware bring-up helpers (support G1 and G2; guard others with ENOTSUP) */
+int  tnp_ddr_init(tnp_session_t *s, int timeout_ms);
+int  tnp_video_init(tnp_session_t *s, const tnp_video_timing_t *t, int timeout_ms);
+
 /* G1-only bring-up helpers (strictly guarded by cfg[0x00] == TNP_BOARD_G1) */
 int  tnp_ddr_init_g1(tnp_session_t *s, int timeout_ms);
 int  tnp_video_init_g1(tnp_session_t *s, const tnp_video_timing_t *t, int timeout_ms);
+
+/* G2-only bring-up & Chrontel CH7301C I2C3 helpers (guarded by tnp_board_is_g2) */
+int  tnp_video_init_g2(tnp_session_t *s, const tnp_video_timing_t *t, int timeout_ms);
+int  tnp_ch7301_read_g2(tnp_session_t *s, uint8_t addr7, uint8_t reg,
+                        uint8_t *val, int timeout_ms);
+int  tnp_ch7301_write_g2(tnp_session_t *s, uint8_t addr7, uint8_t reg,
+                         uint8_t val, int timeout_ms);
+int  tnp_ch7301_init_g2(tnp_session_t *s, uint32_t pixclk_khz, int timeout_ms);
 
 /* VDC 1.5 Endpoint 1 packet encoders (BGR byte order, big-endian coords).
  * Return encoded byte length or -1 if cap is too small. */

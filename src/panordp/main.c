@@ -864,15 +864,17 @@ static int init_hardware(app_t *app) {
         fprintf(stderr, "panordp: failed reading board identity\n");
         return -1;
     }
-    if (board_id != TNP_BOARD_G1) {
-        fprintf(stderr, "panordp: board 0x%08x (%s) is not currently supported (G1 only)\n",
+    if (board_id != TNP_BOARD_G1 && !tnp_board_is_g2(board_id)) {
+        fprintf(stderr, "panordp: board 0x%08x (%s) is not currently supported\n",
                 (unsigned)board_id, tnp_board_name(board_id));
         return -1;
     }
+    bool is_g2 = tnp_board_is_g2(board_id);
     tnp_session_set_irq_cb(&app->tnp, on_tnp_irq, app);
 
     if (app->opts.verbose) {
-        fprintf(stderr, "panordp: G1 connected board=0x%08x fpga=%s rev=%u.%u\n",
+        fprintf(stderr, "panordp: %s connected board=0x%08x fpga=%s rev=%u.%u\n",
+                tnp_board_name(board_id),
                 (unsigned)board_id, tnp_board_fpga(board_id),
                 (unsigned)(fpga_rev >> 16), (unsigned)(fpga_rev & 0xFFFFu));
     }
@@ -886,17 +888,22 @@ static int init_hardware(app_t *app) {
         uint8_t edid[128];
         if (tnp_edid_read(&app->tnp, edid, 2000) == 0 && tnp_edid_validate(edid)) {
             got_timing = tnp_edid_parse_preferred(edid, &timing);
+            if (got_timing && is_g2 && tnp_video_clamp_timing(&timing) && app->opts.verbose) {
+                fprintf(stderr, "panordp: clamped EDID timing to %ux%u (%.1f MHz) for G2\n",
+                        (unsigned)timing.hactive, (unsigned)timing.vactive,
+                        (double)timing.pixclk_khz / 1000.0);
+            }
         }
     }
     if (!got_timing) {
         if (!tnp_video_preset_timing(1024u, 768u, &timing)) {
-            fprintf(stderr, "panordp: failed to select G1 video timing\n");
+            fprintf(stderr, "panordp: failed to select video timing\n");
             return -1;
         }
     }
 
-    if (tnp_ddr_init_g1(&app->tnp, 2000) < 0 || tnp_video_init_g1(&app->tnp, &timing, 2000) < 0) {
-        fprintf(stderr, "panordp: G1 DDR/video initialization failed\n");
+    if (tnp_ddr_init(&app->tnp, 2000) < 0 || tnp_video_init(&app->tnp, &timing, 2000) < 0) {
+        fprintf(stderr, "panordp: DDR/video initialization failed\n");
         return -1;
     }
     app->timing = timing;
@@ -907,12 +914,15 @@ static int init_hardware(app_t *app) {
     clear_g1_screen(app);
 
     (void)tnp_led_set_blue(&app->tnp, TNP_LED_STATE_CONNECTED, 1000);
+    if (is_g2) {
+        app->opts.no_hw_cursor = true;
+    }
     app->hw_cursor_active = !app->opts.no_hw_cursor;
     if (app->hw_cursor_active) {
         (void)tnp_cursor_hide(&app->tnp, 500);
     }
 
-    if (!app->opts.no_usb && !app->opts.view_only) {
+    if (!app->opts.no_usb && !app->opts.view_only && board_id == TNP_BOARD_G1) {
         if (tnp_usb_init_g1(&app->usb, &app->tnp, 2000) == 0) {
             app->usb_active = true;
             if (app->opts.verbose) {
@@ -922,10 +932,12 @@ static int init_hardware(app_t *app) {
         } else {
             fprintf(stderr, "panordp: warning: USB init failed, continuing without HID\n");
         }
+    } else if (is_g2 && !app->opts.no_usb && !app->opts.view_only) {
+        fprintf(stderr, "panordp: G2 USB HID (EP7) not yet implemented; continuing without HID\n");
     }
 
     if (app->opts.audio_mode != PANO_AUD_MODE_NONE) {
-        if (tnp_audio_init_g1(&app->audio, &app->tnp, app->opts.audio_rate, 1500) == 0) {
+        if (tnp_audio_init(&app->audio, &app->tnp, app->opts.audio_rate, 1500) == 0) {
             app->audio_active = true;
             if (app->opts.audio_socket && *app->opts.audio_socket) {
                 snprintf(app->audio_sock_path, sizeof(app->audio_sock_path),
@@ -935,11 +947,11 @@ static int init_hardware(app_t *app) {
                          "/tmp/panordp-%ld-audio.sock", (long)getpid());
             }
             if (app->opts.verbose) {
-                fprintf(stderr, "panordp: G1 WM8750BL audio ready (%u Hz S8 mono EP3)\n",
-                        (unsigned)app->opts.audio_rate);
+                fprintf(stderr, "panordp: %s WM8750BL audio ready (%u Hz S8 mono EP3)\n",
+                        tnp_board_name(board_id), (unsigned)app->opts.audio_rate);
             }
         } else {
-            fprintf(stderr, "panordp: warning: G1 audio init failed, continuing without audio\n");
+            fprintf(stderr, "panordp: warning: audio init failed, continuing without audio\n");
         }
     }
     return 0;

@@ -51,7 +51,7 @@ Unit identity read over TNP (`UDP 8320 -> 8321` discovery and ephemeral-port str
 | `0x2000..0x2003` | `0x2000 = 0x0000000f`, `0x2001 = 0x01018080`, `0x2002 = 0x00010101`, `0x2003 = 0x01307c1f` | Spartan-6 MCB DDR2 (not G1 LPDDR; `0x2004..0x2040` read `0`). |
 | `0x3000..0x30ff`, `0x3800..0x38ff` | Both default to 800×600 @ 60 Hz (`0x40f, 0x31f, 0x257, 0x359, 0x3d1, 0x27e, 0x284, 0x299`); writable: `0x3000..0x3009`, `0x300c`, `0x3023` (`rw=0x7`), `0x3024`/`0x3025` (`rw=0x00ffffff`) | **Dual Display Timing Generators** (Display 0 at `0x3000`, Display 1 at `0x3800`). `0x300a`/`0x300b` read back as `0x3009`. `0x3024`/`0x3025` (mirrored at `0x3824`/`0x3825`) are two 24-bit RGB registers (setting them had no effect on KVM HDMI); `0x3026..0x30ff` are RO `0`. `0x3100..0x37ff` reads `0x1` when Display 0 is disabled (`0x3001=0`) and `0x0` when enabled (`0x3001=3`). `0x3022` (CRC) remained `0` during test-pattern mode. |
 | `0x4000..0x4007` | `0x08000000, 0x0, 0x1, 0x0, 0x0, 0x5, 0x0, 0x0` | Audio control. |
-| `0x5000..0x5fff` | — | SPI Flash — **DO NOT READ OR WRITE** during scans (reading `0x5100` stalls EP0 until power cycle). |
+| `0x5000..0x5fff` | `0x5024..0x502b` CH7301C I2C3; `0x5100` stalls | `0x5000..0x5002` SPI Flash; `0x5024..0x502b` is the G2 CH7301C I2C3 controller (single-word EP0 reads/writes only). **DO NOT read `0x5100` or burst past `0x502b`** (stalls EP0 until power cycle). |
 | `0x6000..0x6011`, `0x6014..0x6025` | `0x6000 = 0x00a1a060`, `0x6014 = 0x00a5a460`; `0x6026..0x6fff` unmapped (`0xdead`) | **Two Pano I2C Masters** (see details below). |
 | `0x7000..0x7fff` | — | RSA/Crypto — **DO NOT TOUCH**. |
 | `0x8000..0x80ff` | `0x8000 = 0x1`, `0x8001 = 0x5` | LEDs (`0x8100..0x8f00` read `0x1`). |
@@ -72,12 +72,16 @@ Control word layout matches `tnptest.cc`: `[28:20]` byte count, `[19:8]` clkdiv,
   - `bit 5 = 1` (`mux = 1, 3`): inactive — does not start (`st=0x00`) and hangs subsequent bus 1 accesses until power cycle.
   - `0x6025` (`rw=0xffffffff`): setting bit 0 clears/zeros `0x601c` reads.
 
-### G2 DVI Output Gap
-- `panotest --mode pattern` (`0x3001 = 2` -> readback `2` -> `0x3001 = 3`), `--set-timing` (`0x3002..0x300c`), and `--mode vdc-bars` (`0x1001 = 0x23` + Endpoint 1 commands) were all accepted and ACKed over TNP, **but the IP-KVM still reported `hdmi.signal: false` (`no_signal`)**.
-- Static analysis of `series2/lx150/progfpga_multiboot` confirms its `VideoDisplayDriver` only handles **G1** board families (`0x20000`/`0x40000`), using an external ICS307 clock synthesizer (`0x0010`) and analog VGA.
-- Per `tomverbeure/panologic-g2` `Pano.ucf`, both **Chrontel CH7301C** DVI transmitters (`0x76` DVI, `0x75` micro-HDMI) share **`V_SPC` (`E8`) / `V_SPD` (`D9`)** with active-low resets **`V1_RESET_N` (`C15`)** and **`V2_RESET_N` (`W18`)**, and boot powered down until woken via I2C register `0x49`.
-- Targeted CH7301C ID probes (`0x4a`/`0x4b`) and full datasheet init sequences (`0x49=0xc0`, `0x21=0x09`, `0x33=0x08`, `0x34=0x16`, `0x36=0x60`, `0x1c=0x00`, `0x1d=0x47`, `0x1f=0x80`, `0x48=0x18`/`0x19`) over `0x6000` (`mux=0,1`) and `0x6014` (`mux=0`), plus checks of `0x6011`/`0x6025`, `0x600c[31:29]`, `0x0010`/`0x0011`, `0x0014`, `0x00d0`, and `0xa002`, confirmed that **neither `0x6000` nor `0x6014` (`mux=0`) exposes `V_SPC`/`V_SPD`**, and KVM remained `hdmi.signal: false`.
-- Determining how stock G2 firmware exposes `V_SPC`/`V_SPD` + `V1_RESET_N`/`V2_RESET_N` (and the SMSC USB3300 ULPI PHY) requires either a PanoSystem 4.x/5.x Pano Direct Service binary, a G2 PCAP from a working host, or switching to open-source G2 gateware.
+### Verified G2 CH7301C I2C3 Controller (`0x5024..0x502b`) & DVI Wake
+Static bitstream disassembly of `stock_g2_lx150.bin` (`V_SPC`=`E8`, `V_SPD`=`D9`) and live verification against a stock G2 Rev B resolved DVI transmitter bring-up:
+- **Shared I2C3 controller at `0x5024..0x502b`:** Single-word EP0 accesses only (never burst into `0x5100`). Requires `mem[0x6011] == 0` and `mem[0x6025] == 0` so the I2C mux routes `0x5024..0x502b` onto `E8`/`D9`.
+- **Resets (`V1_RESET_N`=`C15`, `V2_RESET_N`=`W18`):** Driven active-high automatically after external reset (`AB14`).
+- **Register layout:**
+  - `0x5025` (`CTRL`): default `0`.
+  - `0x5026` (`CMD/STATUS`): `[7:0]` sub-reg, `[9]` RO `BUSY`, `[10]` RO `DONE`, `[11]` RW `GO` (posedge-triggered `0 -> 1`), `[12]` RW `READ` (`1=read`, `0=write`), `[19:13]` RW 7-bit I2C slave (`0x76` DVI-I, `0x75` micro-HDMI), `[22:20]` RW byte count (`1..4`). Wait >=2 ms after setting `GO` before polling `BUSY == 0 && DONE == 1`.
+  - `0x5027` (`TXDATA`): byte 0 in `[7:0]`.
+  - `0x502a` (`RXDATA`, RO): byte 0 lands in `[7:0]`. Single-byte reads carry a 1-read per-chip `RAB` pointer lag (read #1 returns prior `RAB` and sets `RAB = reg`; read #2 returns `reg` cleanly in `[7:0]`). Writes (`RW=0`) target `reg` directly.
+- **Verified live results (`0x76` and `0x75`):** Double-read returned `VID = 0x95` (`0x4a`), `DID = 0x17` (`0x4b`) on both chips. Writing wake sequence `0x49=0xc0, 0x21=0x09, 0x33=0x08, 0x34=0x16, 0x36=0x60, 0x1c=0x00, 0x1d=0x47, 0x1f=0x80, 0x48=0x18` (for <65 MHz; use `0x33=0x06, 0x34=0x26, 0x36=0xa0` for >=65 MHz) read back exact bytes on all 9 registers, and `0x76` Connection Detect (`0x20`) reported `0x2a` (sink present on attached display) while unplugged `0x75` reported `0x00`. Enable scanout via `0x3001` (Display 0) and `0x3801` (Display 1).
 
 ### Critical G2 USB Warning
 - Stock **G2** hardware uses an SMSC USB3300 ULPI PHY + USB2514 hub (**no** NXP ISP1760 controller).
@@ -148,3 +152,48 @@ Verified live against a stock **Pano Logic G1 Rev C** (`cfg[0x00] == 0x00050000`
 - **WM8750BL I2C (`0x6000..0x6010`):** Slave addr `0x00340000`, `ctrl = 0x0020FF31`, data word = `((val9 & 0xFF) << 8) | ((val9 >> 8) & 1) | ((reg & 0x7F) << 1)`.
   - Capture PGA notes: `0x00`/`0x01` (`LINVOL`/`RINVOL`) power up muted (`0x097`) and must be unmuted (`0x017`/`0x117`); `0x20`/`0x21` select `LINPUT1`/`RINPUT1` with +20 dB mic boost (`0x020`); `0x11 = 0x000` (ALC disabled), `0x14 = 0x000` (noise gate disabled), `0x18 = 0x040` (`HPSWEN=1`).
   - PipeWire volume handling: `libspa-audioconvert` applies `SPA_PROP_volume`/`SPA_PROP_channelVolumes` in software (cubic curve), so `pano-audio` keeps WM8750BL digital gain at unity (`0 dB` / `100%`) and forwards only mute state (`0x05 = 0x008` DAC soft-mute / ADC mute) to avoid double attenuation.
+
+---
+
+## 4. Verified Stock G2 Rev B Video, Audio, and USB (`EP7`) Findings
+
+Verified live against a stock **Pano Logic G2 Rev B** (`cfg[0x00] == 0x08010000`, `XC6SLX150`) with DVI0 attached to an IP-KVM and analog Line-Out attached to a host sound card.
+
+### Video (`0xa000..0xa002`, `CH7301C`, `VDC 1.5`)
+- **Spartan-6 MCB DDR2:** Boots ready for framebuffer scanout with zero DDR initialization writes.
+- **Pixel clock PLL (`mem[0xa000]` Display 0):** Encoding is `((M - 1) << 6) | (D - 1)` with `f_pix = 96.0 MHz * M / D` (`M in [2..64]`, `D in [3..64]`; `D < 3` unlocks). Bit 12 (`0x1000`) is RO `LOCKED` (mirrors `mem[0x0015]` bit 2).
+  - 4-point KVM calibration at `800x600` (`663,168 px/frame`):
+    - `0x0044` (`M=2, D=5`, `38.40 MHz`): `57.9 Hz` predicted, KVM `59`
+    - `0x010b` (`M=5, D=12`, `40.00 MHz`): `60.3 Hz` predicted, KVM `62`
+    - `0x0360` (`M=14, D=33`, `40.73 MHz`): `61.4 Hz` predicted, KVM `62`
+    - `0x014b` (`M=6, D=12`, `48.00 MHz`): `72.4 Hz` predicted, KVM `73`
+- **CH7301C `high_clk` threshold:** `1024x768` (`0x0459`, `66.46 MHz` synthesized) requires `high_clk = true` (`0x33=0x06, 0x34=0x26, 0x36=0xa0`); using `>= 65000 kHz` ensures clean lock at `1024x768` and above.
+- **Verified bring-up order:**
+  1. `mem[0x3001] = 0` (disable scanout during clock change)
+  2. Write `mem[0xa000]` and poll bit 12 (`0x1000`) up to `250 ms`
+  3. `tnp_video_set_timing()` (note `0x300a`/`0x300b` alias `0x3009` and ignore writes)
+  4. `tnp_ch7301_init_g2()` (retry once after `50 ms` on transient I2C error)
+  5. `mem[0x1001] = 0x23` (reads back `0x03`), `tnp_vdc_set_dest(origin=0, stride=2048)` on EP1, `mem[0x3001] = 1` (`0x3001 = 3` is solid blank on G2, not a rainbow test pattern)
+- **Verified resolutions:** `800x600`, `1024x768` (`0x02d0` and `0x0459`), `1280x720`, and `1920x1080` (`0x040a` and `0x048b`) all locked and rendered 24bpp tiled VDC 1.5 updates (`fill_rect`, RLE, 2-color, 4-color tiles).
+- **EDID clamp:** Displays advertising > `1920x1080` or > `165 MHz` (e.g., `2560x1440 @ 60 Hz`, `240.55 MHz`) exceed CH7301C single-link DVI limits and must clamp/fall back to `1920x1080 @ 60 Hz` (`148.50 MHz`).
+- **Hardware cursor:** EP5 32×32 ARGB cursor uploads succeed, but `mem[0x3021]` is unimplemented (`0x0`) and no cursor renders via `0x3021`/`0x3024`/`0x3025`/`0x00e7..0x00e9`. Relays disable HW cursor on G2 until the G2 cursor register is identified.
+
+### Audio (`WM8750BL` + `0x4000..0x4005` + `EP3`)
+- **WM8750BL MCLK = `24.000 MHz`** (2× G1's `12.000 MHz`). Master mode (`R7 = 0x042`) is required, and `R8` **must** set `CLKDIV2 = 1` (`0x040`):
+  - `48000 Hz`: `R8 = 0x041` (`440.00 Hz` sine verified at `101.4 dB` SNR, `0x4004 = 0`)
+  - `44100 Hz`: `R8 = 0x063` (`440.00 Hz` sine verified at `108.8 dB` SNR, `0x4004 = 0`)
+  - Without `CLKDIV2`, `R8 = 0x001` runs at `72.000 kHz` (`660.00 Hz`, `104.4 dB` SNR). `R8 = 0x040` runs at `46.875 kHz` (`430.00 Hz`, `106.4 dB` SNR).
+- **`mem[0x4000]`** (`rw = 0x48100000`): `TX_EN = 0x40000000`, `I2S_EN = 0x08000000`, `GATE = 0x00100000` (setting `GATE = 1` silences output). Bit 31 (`RX_EN`) reads back `0`; 1-byte seq-only silence-suppressed EP3 RX packets arrive when `0x4003 != 0` and the codec clocks I2S.
+- **`mem[0x4004]`:** Reports status flags (`0x0` = OK, `0x2` = TX underrun, write `1` to clear), and **`[31:16]` is always `0`** (no consumed-byte counter on G2). `libtnp` paces G2 EP3 TX by wall-clock sample rate and reacts to `0x4004 & 0x2` underruns.
+
+### USB (`EP7` Pure-RTL Controller)
+Stock G2 uses a pure-RTL `USB3300` ULPI PHY + `USB2514` hub controller on **TNP Endpoint 7** (32-bit little-endian words; never send odd 4-byte word counts):
+- **Read (`N` bytes, 4-byte aligned):**
+  - Host → G2 (`8 B`): `[addr, byte_len]`
+  - G2 → Host (`8 + byte_len B`, on `EP=7`): `[addr, 0x00020000 | byte_len, data[0..byte_len-1]]`
+- **Write (`N` bytes, 4-byte aligned):**
+  - Host → G2 (`8 + byte_len B`): `[0x10000000 | addr, byte_len, data[0..byte_len-1]]`
+  - G2 → Host: none
+- **Reset register `0x0000`:** Bit 0 drives `USB3300` `RESET` (active-high, pin `C9`); bit 1 drives `USB2514` `RESET_N` (active-low, pin `W11`); bits `[12:10]` must stay `000` to keep EP7 TX replies enabled. Writing `[0x10000000, 4, 0x00000002]` releases both resets and reads back `0x00000002`.
+- **Hazard:** Sending `[0x40000000, 4]` returned `[0x60000000, 0x00020008, 0x10000000, 0x00000000]` and silenced EP7 until power cycle. Do not send `0x40000000` until decoded.
+- **Address space:** `0x0000..0x001c` returned `00000002 00000000 ffffffff 00000000 ffffffff 00000000 ffffffff 00000000`; `0x0020..0x1000+` behaves as read/write memory (`0x0020` verified RW). Full USB transaction framing (ULPI/hub enumeration/SETUP/IN/OUT) remains to be reverse-engineered.

@@ -8,18 +8,18 @@ This document describes the components, protocols, supported features, CLI flags
 
 | Component | Path | Purpose |
 | --- | --- | --- |
-| `libtnp` | `include/tnp/`, `src/libtnp/` | Core TNP protocol library (framing, EP0, discovery, LED, EDID, VDC 1.5, G1 USB, G1 audio). |
+| `libtnp` | `include/tnp/`, `src/libtnp/` | Core TNP protocol library (framing, EP0, discovery, LED, EDID, VDC 1.5, G1/G2 video & audio, G1 USB). |
 | `panod` | `src/panod/` | Multi-interface discovery daemon and per-MAC relay dispatcher. |
 | `panotest` | `src/panotest/` | Hardware diagnostic and bring-up relay (status, EDID, LED, button, pattern, VDC color bars). |
 | `panosim` | `src/panosim/` | Mock Pano G2 Rev B responder for automated tests without hardware. |
-| `Xpano` | `src/xpano/` | Standalone Xorg video (`pano_drv.so`) and XInput (`panoinput_drv.so`) DDX launcher for G1. |
-| `pano-audio` | `src/panoaudio/` | Standalone PipeWire bridge daemon for G1 full-duplex audio (`AF_UNIX` `SOCK_SEQPACKET` IPC). |
-| `panovnc` | `src/panovnc/` | Clean-room C11 VNC (RFB 3.3/3.7/3.8) to TNP relay for G1. |
-| `panordp` | `src/panordp/` | FreeRDP 3 RDP to TNP relay for G1. |
-| `panospice` | `src/panospice/` | `spice-client-glib-2.0` + `libusbredirparser` SPICE to TNP relay for G1 (display, cursor, inputs, audio, USB redirection, login UI). |
+| `Xpano` | `src/xpano/` | Standalone Xorg video (`pano_drv.so`) and XInput (`panoinput_drv.so`) DDX launcher for G1 and G2 (video/audio). |
+| `pano-audio` | `src/panoaudio/` | Standalone PipeWire bridge daemon for G1/G2 full-duplex audio (`AF_UNIX` `SOCK_SEQPACKET` IPC). |
+| `panovnc` | `src/panovnc/` | Clean-room C11 VNC (RFB 3.3/3.7/3.8) to TNP relay for G1 and G2 (video/audio). |
+| `panordp` | `src/panordp/` | FreeRDP 3 RDP to TNP relay for G1 and G2 (video/audio). |
+| `panospice` | `src/panospice/` | `spice-client-glib-2.0` + `libusbredirparser` SPICE to TNP relay for G1 (full) and G2 (video/audio). |
 | `ui_gfx` | `include/tnp/ui_gfx.h`, `src/common/ui_gfx.c` | Shared XRGB8888 rendering, font, background loader, cursor, keyboard, and layout primitives. |
 | `login_ui` | `include/tnp/login_ui.h`, `src/common/login_ui.c` | Shared interactive on-screen login window for `panovnc`, `panordp`, `panospice`, and `lightdm-pano-greeter`. |
-| `panochooser` | `src/panochooser/` | On-screen session/host chooser for G1 with two-stage screensaver/blanking idle pipeline. |
+| `panochooser` | `src/panochooser/` | On-screen session/host chooser for G1 (full) and G2 (video) with two-stage screensaver/blanking idle pipeline. |
 | `panosaver` | `src/panosaver/` | `Xpano` screensaver wrapper (`auto`, `xlock`, `xscreensaver`, `builtin`, or custom command). |
 | `lightdm-pano-greeter` | `src/lightdm-greeter/` | Pure C11 + `libX11` LightDM greeter speaking LightDM's binary IPC protocol directly. |
 
@@ -32,9 +32,9 @@ This document describes the components, protocols, supported features, CLI flags
 - **Reliable Stream Session (`session.c`):** `SYN` / `SYN+ACK` / `ACK` / `NACK` / `RST` state machine, EP0 `CFG`/`MEM` register reads and writes, EP0 interrupt callbacks (button press), non-blocking `MSG_DONTWAIT` receives, and EP1/3/4/5 send paths.
 - **Discovery (`discover.c`):** Stateless `DGRAM` broadcast and unicast probes returning board ID, FPGA revision, MAC, IP, and serial number.
 - **Peripherals (`led.c`, `edid.c`):** LED color/state control and I2C EDID 128-byte reader, validator, and preferred-timing parser.
-- **Video (`video.c`):** G1 LPDDR and ICS307 clock setup, timing generator presets, VDC 1.5 Endpoint 1 encoders (`fill_rect`, solid RLE, 2-color, 4-color, general RLE, `mem_blit`), and EP5 32×32 ARGB/2-color hardware cursor.
+- **Video (`video.c`):** Board-aware `tnp_ddr_init()` / `tnp_video_init()` helpers (`_g1` and `_g2` entry points). Configures G1 LPDDR + ICS307 or G2 pixel clock PLL (`0xa000`, `96.0 MHz` base, `D >= 3`) + CH7301C I2C3 wake (`0x5024..0x502b`, `high_clk` at `>= 65 MHz`), clamps G2 EDID timings to `<= 1920x1080` / `165 MHz` (`tnp_video_clamp_timing()`), sets VDC 1.5 (`2048`-px stride), provides Endpoint 1 encoders (`fill_rect`, solid RLE, 2-color, 4-color, general RLE, `mem_blit`), and supports the G1 EP5 32×32 ARGB/2-color hardware cursor.
 - **G1 USB Host (`usb.c`):** Strictly guarded by `cfg[0x00] == TNP_BOARD_G1`. Initializes the NXP ISP1760 controller over EP4 (toggling `mem[0x00F0]` bit 0 only), recursively enumerates the 2-level G1 hub chain (internal hub → SMSC USB2513 Multi-TT hub), tracks general USB devices (`devs[]`, full config descriptors up to 1024 B, per-endpoint toggles), supports live hotplug scanning, Control/Bulk/Interrupt transfers (chunked payloads and `ISP_ATL_BULK_PAYLOAD`), raw INT PTD slots with shared read-to-clear `pending_int_donemap`, `tnp_usb_claim_raw()` / `tnp_usb_release_raw()` / `tnp_usb_reset_dev()`, and boot-protocol HID keyboards and mice (with HID LED sync for Num/Caps/Scroll Lock).
-- **G1 Audio (`audio.c`):** Strictly guarded by `cfg[0x00] == TNP_BOARD_G1`. Configures the Wolfson WM8750BL codec over I2C (`0x00340000`) and streams full-duplex signed 8-bit (`S8`) mono PCM over Endpoint 3 (`48000`, `44100`, `22050`, or `8000` Hz), with 1st-order error-feedback noise-shaped `S16_LE` → `S8` playback conversion and hardware FIFO tracking (`mem[0x4004]`).
+- **G1 & G2 Audio (`audio.c`):** `tnp_audio_init()` supports G1 (`cfg[0x00] == TNP_BOARD_G1`) and the G2 family (`tnp_board_is_g2()`), keeping `tnp_audio_init_g1()` guarded to G1. Configures the Wolfson WM8750BL codec over I2C (`0x00340000`, setting `CLKDIV2 = 1` / `R8 |= 0x040` on G2 for its `24.0 MHz` MCLK) and streams signed 8-bit (`S8`) mono PCM over Endpoint 3 (`48000`, `44100`, `22050`, or `8000` Hz) with 1st-order error-feedback noise-shaped `S16_LE` → `S8` playback conversion. On G1, TX pacing tracks the hardware consumed-byte counter in `mem[0x4004][31:16]`; on G2 (`mem[0x4004][31:16] == 0`), TX pacing uses wall-clock sample rate estimation with `0x4004` underrun/overflow monitoring.
 
 ### `panod` (`src/panod/`)
 - Multi-interface L2 broadcast and routed unicast/CIDR discovery.
@@ -68,7 +68,7 @@ This document describes the components, protocols, supported features, CLI flags
 
 Standalone Xorg video (`ABI_VIDEODRV_VERSION 25.2`, `HW_SKIP_CONSOLE`) and native XInput (`ABI_XINPUT_VERSION 24.4`) DDX modules plus a thin launcher wrapping `/usr/lib/xorg/Xorg` for stock Pano Logic G1 clients.
 
-- **Board Guard:** `pano_drv.so` checks `cfg[0x00] == TNP_BOARD_G1` (`0x00050000`) during `PanoPreInit` and exits with an error for non-G1 clients (such as G2) before any DDR, video, USB, or audio writes, matching `panovnc` and `panordp`.
+- **Board Guard:** `pano_drv.so` accepts stock G1 (`0x00050000`) and G2 family clients (`tnp_board_is_g2()`), rejecting other board IDs before hardware writes. On G2, `pano_drv.so` clamps EDID modes to `<= 1920x1080 / 165 MHz`, uses Xorg software cursor (EP5 hardware cursor register TBD), enables WM8750BL audio (`EP3`), and skips G1 ISP1760 USB initialization (EP7 USB host support pending).
 - **Video & HW Cursor:** Builds against `third_party/xserver` (`xorg-server-21.1.16`) and `src/xpano/xorg_compat/`. Negotiates EDID preferred mode (`--geometry` override, `1024x768` fallback), initializes G1 LPDDR + ICS307 + VDC 1.5, tracks dirty regions with Xorg `Damage`, packs 24bpp tiles in ≤1400 B UDP packets, and drives the native 32×32 ARGB/2-color cursor on EP5 + `mem[0x3021]`.
 - **USB HID Input:** `pano_drv.so` polls G1 ISP1760 HID devices and sends events to `panoinput_drv.so` (`PanoKbd` / `PanoMouse`) over local `AF_UNIX` `SOCK_DGRAM` IPC (`include/tnp/input_ipc.h`). Disable with `--no-usb`.
 - **Audio ↔ PipeWire Bridge (`pano-audio`):** Connects over `AF_UNIX` `SOCK_SEQPACKET` IPC (`include/tnp/audio_ipc.h`) and creates virtual `Audio/Sink` (`pano-<ip>-sink`, stereo `S16_LE`) and `Audio/Source` (`pano-<ip>-source`, mono `S16_LE`) PipeWire nodes. Uses PipeWire software volume with WM8750BL hardware mute forwarding (`0x05` DAC soft-mute / ADC mute) to avoid double attenuation. `Xpano` continues gracefully without audio if PipeWire is absent or `--no-audio` is set.
@@ -93,7 +93,7 @@ Standalone Xorg video (`ABI_VIDEODRV_VERSION 25.2`, `HW_SKIP_CONSOLE`) and nativ
 
 ## 4. VNC Relay (`panovnc`)
 
-Clean-room C11 VNC (`RFB 3.3 / 3.7 / 3.8`) to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`cfg[0x00] != TNP_BOARD_G1`) before any hardware initialization.
+Clean-room C11 VNC (`RFB 3.3 / 3.7 / 3.8`) to TNP relay for stock Pano Logic G1 (full) and G2 (video/audio; software cursor; G1 ISP1760 USB skipped until EP7 host support lands) clients.
 
 - **Authentication & TLS:**
   - `None` (type 1)
@@ -128,7 +128,7 @@ Clean-room C11 VNC (`RFB 3.3 / 3.7 / 3.8`) to TNP relay for stock Pano Logic G1 
 
 ## 5. RDP Relay (`panordp`)
 
-FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`cfg[0x00] != TNP_BOARD_G1`) before any hardware initialization.
+FreeRDP 3 to TNP relay for stock Pano Logic G1 (full) and G2 (video/audio; software cursor; G1 ISP1760 USB skipped until EP7 host support lands) clients.
 
 - **Graphics & Display:** `PIXEL_FORMAT_BGRX32` software GDI + `RDPGFX` dynamic pipeline (`--no-gfx` falls back to GDI/RFX), plus `DISP` dynamic display control for EDID preferred mode negotiation (`--geometry` override, `1024×768` fallback, letterbox fallback).
 - **Security & Auth:** NLA/CredSSP, TLS, and RDP security (`--user`, `--domain`, `--passwd-file` or `$PANO_RDP_PASSWORD`, `--no-nla`). Strict CA verification by default; `--cert-tofu` trusts new certificates on first use and rejects changes; `--cert-ignore` accepts untrusted/self-signed certificates for the session.
@@ -161,7 +161,7 @@ FreeRDP 3 to TNP relay for stock Pano Logic G1 clients. Rejects non-G1 boards (`
 
 ## 6. SPICE Relay (`panospice`)
 
-`libspice-client-glib-2.0` SPICE to TNP relay for stock Pano Logic G1 clients (`src/panospice/`), with full G1 ISP1760 USB redirection via `libusbredirparser`. Rejects non-G1 boards (`cfg[0x00] != TNP_BOARD_G1`) before any hardware initialization. Reuses `src/panordp/{keymap,util,audio}.c` and the shared `login_ui` on a single GLib `GMainLoop`.
+`libspice-client-glib-2.0` SPICE to TNP relay for stock Pano Logic G1 (full, including G1 ISP1760 USB redirection via `libusbredirparser`) and G2 (video/audio; software cursor; G1 ISP1760 USB skipped until EP7 host support lands) clients (`src/panospice/`). Reuses `src/panordp/{keymap,util,audio}.c` and the shared `login_ui` on a single GLib `GMainLoop`.
 
 - **Display & Resize:** Supports `SPICE_SURFACE_FMT_32_xRGB`, `32_ARGB`, `16_565`, and `16_555` (both positive and negative strides). Reads G1 EDID preferred mode (`--geometry` override, `1024×768` fallback), switches G1 preset timings when possible (centered letterbox fallback), and requests guest monitor resize over `vdagent` when `agent-connected` is true.
 - **Cursor & Input:** G1 EP5 32×32 ARGB hardware cursor (`--no-hw-cursor` to disable, cropped/hotspot-clamped) and G1 ISP1760 USB HID keyboard/mouse forwarding (`--no-usb`, `--view-only`, XT Set-1 `0x100|xt` scancodes, client and server mouse modes, scroll wheel buttons, bidirectional Lock LED sync).
@@ -230,7 +230,7 @@ Low-level drawing, layout, and input primitives live in `include/tnp/ui_gfx.h` a
 
 On-screen session and host chooser for stock Pano Logic G1 clients (`src/panochooser/`), matching the rounded sky-blue styling of `panordp`/`panovnc` via `ui_gfx`.
 
-- **Board Guard:** Checks `cfg[0x00] == TNP_BOARD_G1` before any G1 video or USB initialization.
+- **Board Guard:** Accepts stock G1 (`0x00050000`) and G2 family clients (`tnp_board_is_g2()`). On G2, clamps EDID to `<= 1920x1080 / 165 MHz`, disables EP5 hardware cursor, and skips G1 ISP1760 USB initialization until EP7 USB host support lands.
 - **Configuration & Live Reload:** Reads an INI file (`--config /etc/panologic/chooser.conf`) containing an optional `[chooser]` section (`title`, `gravity`, `margin`, `background`, `no_title`, `saver_after`, `blank_after`, `saver_command`) and one `[Session Label]` section per entry (`description`, `command`). Also accepts repeatable `--entry "Label[|Description]=command"` flags. Reloads configuration cleanly on `SIGHUP`.
 - **Direct Launch & Geometry Pass-Through:** Expands placeholders (`%i`, `%m`, `%M`, `%b`, `%B`, `%r`, `%s`, `%g`, `%%`) via `src/panod/argv.c` and launches selected commands directly with `execv()` (no shell). When `--geometry <WxH>` is set, `panochooser` substitutes `%g` in session commands and passes `--geometry %g` to auto-launched `panosaver`.
 - **Two-Stage Idle Pipeline:**

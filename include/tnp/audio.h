@@ -41,6 +41,7 @@ typedef void (*tnp_audio_rx_cb_t)(const int16_t *samples, size_t nsamples, void 
 typedef struct tnp_audio {
     tnp_session_t *session;
     bool           initialized;
+    bool           is_g2;
     uint32_t       sample_rate;
     bool           tx_enabled;
     bool           rx_enabled;
@@ -52,6 +53,8 @@ typedef struct tnp_audio {
 
     int32_t        tx_err_state;
     int32_t        fifo_est_bytes;
+    uint64_t       last_poll_ms;
+    uint64_t       frac_acc;
 
     uint8_t        last_rx_seq;
     bool           have_rx_seq;
@@ -73,6 +76,7 @@ typedef struct tnp_audio {
 /* Pure codec / math helpers (unit-testable without hardware) */
 uint32_t tnp_wm8750_pack_i2c(uint8_t reg, uint16_t val9);
 bool     tnp_wm8750_sr_reg(uint32_t sample_rate_hz, uint16_t *reg_val_out);
+bool     tnp_wm8750_sr_reg_g2(uint32_t sample_rate_hz, uint16_t *reg_val_out);
 uint8_t  tnp_audio_pct_to_dac_vol(uint8_t vol_pct);
 uint8_t  tnp_audio_pct_to_adc_vol(uint8_t vol_pct);
 size_t   tnp_audio_s16_to_s8(const int16_t *in, size_t nframes, unsigned channels,
@@ -80,8 +84,10 @@ size_t   tnp_audio_s16_to_s8(const int16_t *in, size_t nframes, unsigned channel
 size_t   tnp_audio_decode_rx_pkt(const uint8_t *pkt, size_t len,
                                  int16_t *out, size_t out_cap, uint8_t *seq_out);
 
-/* Hardware control & streaming (strictly G1 only: cfg[0x00] == TNP_BOARD_G1) */
+/* Hardware control & streaming (supports G1 and G2; guards others with ENOTSUP) */
 int    tnp_wm8750_write(tnp_session_t *s, uint8_t reg, uint16_t val9, int timeout_ms);
+int    tnp_audio_init(tnp_audio_t *a, tnp_session_t *s,
+                      uint32_t sample_rate_hz, int timeout_ms);
 int    tnp_audio_init_g1(tnp_audio_t *a, tnp_session_t *s,
                          uint32_t sample_rate_hz, int timeout_ms);
 int    tnp_audio_set_stream(tnp_audio_t *a, bool tx_en, bool rx_en, int timeout_ms);

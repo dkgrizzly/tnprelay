@@ -3,6 +3,7 @@
 #include "tnp/session.h"
 #include "tnp/video.h"
 
+#include <errno.h>
 #include <getopt.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -71,6 +72,28 @@ static void dump_regs(tnp_session_t *s, int timeout_ms) {
             printf("  mem[0x%04x] = 0x%08x\n", mem_regs[i], val);
         } else {
             printf("  mem[0x%04x] = <timeout/error>\n", mem_regs[i]);
+        }
+    }
+    fflush(stdout);
+}
+
+static void log_g2_ch7301_status(tnp_session_t *s, int timeout_ms) {
+    static const struct {
+        uint8_t     addr7;
+        const char *label;
+    } devs[] = {
+        { TNP_CH7301_ADDR_DVI,  "DVI-I" },
+        { TNP_CH7301_ADDR_HDMI, "micro-HDMI" },
+    };
+    for (size_t i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
+        uint8_t vid = 0, did = 0, det = 0;
+        if (tnp_ch7301_read_g2(s, devs[i].addr7, 0x4Au, &vid, timeout_ms) == 0 &&
+            tnp_ch7301_read_g2(s, devs[i].addr7, 0x4Bu, &did, timeout_ms) == 0 &&
+            tnp_ch7301_read_g2(s, devs[i].addr7, 0x20u, &det, timeout_ms) == 0) {
+            printf("CH7301C 0x%02x (%s): VID=0x%02x DID=0x%02x detect=0x%02x\n",
+                   devs[i].addr7, devs[i].label, vid, did, det);
+        } else {
+            printf("CH7301C 0x%02x (%s): <i2c error>\n", devs[i].addr7, devs[i].label);
         }
     }
     fflush(stdout);
@@ -281,6 +304,13 @@ int main(int argc, char **argv) {
         printf("EDID:   preferred %ux%u @ %.1f Hz (pclk %.2f MHz)\n",
                (unsigned)timing.hactive, (unsigned)timing.vactive, hz,
                (double)timing.pixclk_khz / 1000.0);
+        if (tnp_board_is_g2(board_id) && tnp_video_clamp_timing(&timing)) {
+            disp_w = timing.hactive;
+            disp_h = timing.vactive;
+            printf("EDID:   clamped to %ux%u (pclk %.2f MHz) for G2 CH7301C single-link DVI\n",
+                   (unsigned)timing.hactive, (unsigned)timing.vactive,
+                   (double)timing.pixclk_khz / 1000.0);
+        }
     } else {
         printf("EDID:   not available or invalid\n");
     }
@@ -288,6 +318,9 @@ int main(int argc, char **argv) {
 
     if (do_dump) {
         dump_regs(&sess, timeout_ms);
+        if (tnp_board_is_g2(board_id)) {
+            log_g2_ch7301_status(&sess, timeout_ms);
+        }
     }
 
     if (do_led) {
@@ -302,8 +335,29 @@ int main(int argc, char **argv) {
         (void)tnp_led_set_blue(&sess, TNP_LED_STATE_CONNECTED, timeout_ms);
     }
 
+    int rc = 0;
+    bool g2_video_ready = false;
     if (do_set_timing) {
-        if (have_timing) {
+        if (tnp_board_is_g2(board_id)) {
+            if (!have_timing) {
+                (void)tnp_video_preset_timing(1024u, 768u, &timing);
+                disp_w = timing.hactive;
+                disp_h = timing.vactive;
+                have_timing = true;
+            }
+            uint32_t actual_khz = 0u;
+            uint32_t clk_reg = tnp_g2_calc_pixclk(timing.pixclk_khz, &actual_khz);
+            printf("Initializing G2 video %ux%u (0xa000=0x%04x, pclk %.2f MHz)...\n",
+                   (unsigned)timing.hactive, (unsigned)timing.vactive,
+                   (unsigned)clk_reg, (double)actual_khz / 1000.0);
+            if (tnp_video_init_g2(&sess, &timing, timeout_ms) < 0) {
+                fprintf(stderr, "panotest: G2 video init failed (%s)\n", strerror(errno));
+                rc = 1;
+            } else {
+                g2_video_ready = true;
+                log_g2_ch7301_status(&sess, timeout_ms);
+            }
+        } else if (have_timing) {
             uint32_t mhz = (timing.pixclk_khz + 500u) / 1000u;
             uint32_t synth = tnp_calc_clk_synth(mhz);
             printf("Programming clock synth (0x%06x for %u MHz) and VGA timing...\n", synth, mhz);
@@ -314,8 +368,22 @@ int main(int argc, char **argv) {
         }
     }
 
-    int rc = 0;
-    if (mode == MODE_PATTERN || mode == MODE_ALL) {
+    if (rc == 0 && tnp_board_is_g2(board_id) && !g2_video_ready &&
+        (mode == MODE_PATTERN || mode == MODE_VDC_BARS || mode == MODE_ALL)) {
+        tnp_video_timing_t fallback;
+        (void)tnp_video_preset_timing(800u, 600u, &fallback);
+        disp_w = fallback.hactive;
+        disp_h = fallback.vactive;
+        if (tnp_video_init_g2(&sess, &fallback, timeout_ms) < 0) {
+            fprintf(stderr, "panotest: G2 default 800x600 video init failed (%s)\n", strerror(errno));
+            rc = 1;
+        } else {
+            g2_video_ready = true;
+            log_g2_ch7301_status(&sess, timeout_ms);
+        }
+    }
+
+    if (rc == 0 && (mode == MODE_PATTERN || mode == MODE_ALL)) {
         uint32_t rb = 0;
         if (tnp_session_mem_write(&sess, TNP_MEM_VGA_CTRL, 2u, timeout_ms) < 0 ||
             tnp_session_mem_read(&sess, TNP_MEM_VGA_CTRL, &rb, timeout_ms) < 0 ||
@@ -323,6 +391,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "panotest: hardware pattern test failed\n");
             rc = 1;
         } else {
+            if (tnp_board_is_g2(board_id)) {
+                (void)tnp_session_mem_write(&sess, TNP_MEM_VGA1_CTRL, 3u, timeout_ms);
+            }
             printf("Pattern mode enabled (readback 0x%08x -> wrote 3)\n", rb);
             fflush(stdout);
         }

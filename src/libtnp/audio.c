@@ -34,6 +34,18 @@ bool tnp_wm8750_sr_reg(uint32_t sample_rate_hz, uint16_t *reg_val_out) {
     return true;
 }
 
+bool tnp_wm8750_sr_reg_g2(uint32_t sample_rate_hz, uint16_t *reg_val_out) {
+    uint16_t v = 0u;
+    if (!tnp_wm8750_sr_reg(sample_rate_hz, &v)) {
+        return false;
+    }
+    /* Stock G2 feeds 24.000 MHz MCLK (2x G1's 12 MHz); set CLKDIV2 (bit 6). */
+    if (reg_val_out) {
+        *reg_val_out = (uint16_t)(v | 0x040u);
+    }
+    return true;
+}
+
 uint8_t tnp_audio_pct_to_dac_vol(uint8_t vol_pct) {
     if (vol_pct == 0u) {
         return 0x00u; /* digital mute */
@@ -237,8 +249,8 @@ int tnp_audio_set_capture_vol(tnp_audio_t *a, uint8_t vol_pct, bool muted, int t
     return rc;
 }
 
-int tnp_audio_init_g1(tnp_audio_t *a, tnp_session_t *s,
-                      uint32_t sample_rate_hz, int timeout_ms) {
+int tnp_audio_init(tnp_audio_t *a, tnp_session_t *s,
+                   uint32_t sample_rate_hz, int timeout_ms) {
     if (!a || !s || !s->connected) {
         errno = EINVAL;
         return -1;
@@ -246,28 +258,34 @@ int tnp_audio_init_g1(tnp_audio_t *a, tnp_session_t *s,
     if (sample_rate_hz == 0u) {
         sample_rate_hz = TNP_AUDIO_DEFAULT_RATE;
     }
-    uint16_t sr_reg = 0u;
-    if (!tnp_wm8750_sr_reg(sample_rate_hz, &sr_reg)) {
-        errno = EINVAL;
-        return -1;
-    }
 
     uint32_t board_id = 0u;
     if (tnp_session_cfg_read(s, TNP_CFG_BOARD_ID, &board_id, timeout_ms) < 0) {
         return -1;
     }
-    if (board_id != TNP_BOARD_G1) {
+    bool is_g2 = tnp_board_is_g2(board_id);
+    if (board_id != TNP_BOARD_G1 && !is_g2) {
         errno = ENOTSUP;
+        return -1;
+    }
+
+    uint16_t sr_reg = 0u;
+    bool sr_ok = is_g2 ? tnp_wm8750_sr_reg_g2(sample_rate_hz, &sr_reg)
+                       : tnp_wm8750_sr_reg(sample_rate_hz, &sr_reg);
+    if (!sr_ok) {
+        errno = EINVAL;
         return -1;
     }
 
     memset(a, 0, sizeof(*a));
     a->session = s;
+    a->is_g2 = is_g2;
     a->sample_rate = sample_rate_hz;
     a->out_vol_pct = 100u;
     a->out_muted = false;
     a->in_vol_pct = 100u;
     a->in_muted = false;
+    a->last_poll_ms = tnp_monotonic_ms();
 
     static const struct { uint8_t reg; uint16_t val; } pre_init[] = {
         { 0x0Fu, 0x001u }, /* software reset */
@@ -332,6 +350,23 @@ int tnp_audio_init_g1(tnp_audio_t *a, tnp_session_t *s,
     return 0;
 }
 
+int tnp_audio_init_g1(tnp_audio_t *a, tnp_session_t *s,
+                      uint32_t sample_rate_hz, int timeout_ms) {
+    if (!a || !s || !s->connected) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t board_id = 0u;
+    if (tnp_session_cfg_read(s, TNP_CFG_BOARD_ID, &board_id, timeout_ms) < 0) {
+        return -1;
+    }
+    if (board_id != TNP_BOARD_G1) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    return tnp_audio_init(a, s, sample_rate_hz, timeout_ms);
+}
+
 int tnp_audio_set_stream(tnp_audio_t *a, bool tx_en, bool rx_en, int timeout_ms) {
     if (!a || !a->session || !a->initialized) {
         errno = ENOTCONN;
@@ -352,6 +387,8 @@ int tnp_audio_set_stream(tnp_audio_t *a, bool tx_en, bool rx_en, int timeout_ms)
         }
         a->fifo_est_bytes = 0;
         a->tx_err_state = 0;
+        a->last_poll_ms = tnp_monotonic_ms();
+        a->frac_acc = 0u;
     } else if ((tx_en && !a->tx_enabled) || (rx_en && !a->rx_enabled)) {
         if (tnp_session_mem_write(a->session, TNP_MEM_AUDIO_CTRL,
                                   TNP_AUDIO_CTRL_RESET, timeout_ms) < 0) {
@@ -368,6 +405,8 @@ int tnp_audio_set_stream(tnp_audio_t *a, bool tx_en, bool rx_en, int timeout_ms)
         }
         a->fifo_est_bytes = 0;
         a->tx_err_state = 0;
+        a->last_poll_ms = tnp_monotonic_ms();
+        a->frac_acc = 0u;
     } else {
         tnp_reg_write_t upd_seq[2] = {
             { TNP_MEM_AUDIO_TRIG, rx_en ? TNP_AUDIO_TRIG_DEFAULT : 0u },
@@ -379,6 +418,8 @@ int tnp_audio_set_stream(tnp_audio_t *a, bool tx_en, bool rx_en, int timeout_ms)
         if (!tx_en) {
             a->fifo_est_bytes = 0;
             a->tx_err_state = 0;
+            a->last_poll_ms = tnp_monotonic_ms();
+            a->frac_acc = 0u;
         }
     }
 
@@ -430,18 +471,49 @@ int tnp_audio_poll_status(tnp_audio_t *a, uint16_t *consumed_out,
     if (tnp_session_mem_read(a->session, TNP_MEM_AUDIO_IRQ, &st, timeout_ms) < 0) {
         return -1;
     }
-    uint16_t consumed = (uint16_t)((st >> 16) & 0xFFFFu);
+    uint16_t consumed = 0u;
     bool ovf = (st & TNP_AUDIO_STAT_TX_OVF) != 0u;
     bool und = (st & TNP_AUDIO_STAT_TX_UND) != 0u;
 
-    /* Ignore initial 0xFFFF sentinel on first read after BCLK reset */
-    if (consumed != 0xFFFFu) {
-        a->fifo_est_bytes -= (int32_t)consumed;
-        if (a->fifo_est_bytes < 0) {
+    if (a->is_g2) {
+        /* G2 mem[0x4004][31:16] is always 0 (no consumed-byte counter); pace by wall clock. */
+        uint64_t now = tnp_monotonic_ms();
+        uint64_t dt = (now >= a->last_poll_ms) ? (now - a->last_poll_ms) : 0u;
+        a->last_poll_ms = now;
+        if (a->tx_enabled) {
+            uint64_t total = dt * (uint64_t)a->sample_rate + a->frac_acc;
+            uint64_t est = total / 1000u;
+            a->frac_acc = total % 1000u;
+            if (est > (uint64_t)INT32_MAX) {
+                a->fifo_est_bytes = 0;
+                consumed = 0xFFFFu;
+            } else {
+                a->fifo_est_bytes -= (int32_t)est;
+                if (a->fifo_est_bytes < 0) {
+                    a->fifo_est_bytes = 0;
+                }
+                consumed = (est > 0xFFFFu) ? 0xFFFFu : (uint16_t)est;
+            }
+            if (und) {
+                a->fifo_est_bytes = 0;
+            } else if (ovf) {
+                a->fifo_est_bytes = (int32_t)TNP_AUDIO_TX_FIFO_BYTES;
+            }
+        } else {
             a->fifo_est_bytes = 0;
+            a->frac_acc = 0u;
         }
     } else {
-        consumed = 0u;
+        consumed = (uint16_t)((st >> 16) & 0xFFFFu);
+        /* Ignore initial 0xFFFF sentinel on first read after BCLK reset */
+        if (consumed != 0xFFFFu) {
+            a->fifo_est_bytes -= (int32_t)consumed;
+            if (a->fifo_est_bytes < 0) {
+                a->fifo_est_bytes = 0;
+            }
+        } else {
+            consumed = 0u;
+        }
     }
     if (ovf) {
         a->tx_overflows++;

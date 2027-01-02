@@ -609,12 +609,17 @@ PanoPreInit(ScrnInfoPtr pScrn, int flags)
                    (unsigned)((pPano->fpga_rev >> 16) & 0xFFFFu),
                    (unsigned)(pPano->fpga_rev & 0xFFFFu));
 
-        if (pPano->board_id != TNP_BOARD_G1) {
+        if (pPano->board_id != TNP_BOARD_G1 && !tnp_board_is_g2(pPano->board_id)) {
             xf86DrvMsg(pScrn->scrnIndex, X_ERROR,
-                       "Unsupported board_id 0x%08x (Xpano currently supports stock G1 0x%08x only)\n",
+                       "Unsupported board_id 0x%08x (Xpano supports stock G1 0x%08x and G2 family only)\n",
                        (unsigned)pPano->board_id, (unsigned)TNP_BOARD_G1);
             PanoFreeRec(pScrn);
             return FALSE;
+        }
+        if (tnp_board_is_g2(pPano->board_id)) {
+            pPano->hw_cursor = FALSE;
+            xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                       "G2 detected: using software cursor (EP5 HW cursor register TBD) and skipping G1 ISP1760 USB\n");
         }
     } else {
         xf86DrvMsg(pScrn->scrnIndex, X_INFO, "Running in NoHardware offline mode\n");
@@ -1424,13 +1429,22 @@ PanoScreenInit(ScreenPtr pScreen, int argc, char **argv)
     pScrn->vtSema = TRUE;
 
     if (pPano->session_open) {
-        xf86DrvMsg(pScrn->scrnIndex, X_INFO, "Initializing G1 LPDDR and video timing...\n");
-        if (tnp_ddr_init_g1(&pPano->session, 3000) < 0) {
-            xf86DrvMsg(pScrn->scrnIndex, X_ERROR, "tnp_ddr_init_g1 failed: %s\n", strerror(errno));
+        if (tnp_board_is_g2(pPano->board_id) && tnp_video_clamp_timing(&pPano->timing)) {
+            xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                       "Clamped video timing to %ux%u (%.1f MHz) for G2 CH7301C\n",
+                       (unsigned)pPano->timing.hactive, (unsigned)pPano->timing.vactive,
+                       (double)pPano->timing.pixclk_khz / 1000.0);
+            pPano->fb_w = pPano->timing.hactive;
+            pPano->fb_h = pPano->timing.vactive;
+        }
+        xf86DrvMsg(pScrn->scrnIndex, X_INFO, "Initializing %s memory and video timing...\n",
+                   tnp_board_name(pPano->board_id));
+        if (tnp_ddr_init(&pPano->session, 3000) < 0) {
+            xf86DrvMsg(pScrn->scrnIndex, X_ERROR, "tnp_ddr_init failed: %s\n", strerror(errno));
             return FALSE;
         }
-        if (tnp_video_init_g1(&pPano->session, &pPano->timing, 3000) < 0) {
-            xf86DrvMsg(pScrn->scrnIndex, X_ERROR, "tnp_video_init_g1 failed: %s\n", strerror(errno));
+        if (tnp_video_init(&pPano->session, &pPano->timing, 3000) < 0) {
+            xf86DrvMsg(pScrn->scrnIndex, X_ERROR, "tnp_video_init failed: %s\n", strerror(errno));
             return FALSE;
         }
         (void)tnp_led_set_blue(&pPano->session, TNP_LED_STATE_CONNECTED, 1000);
@@ -1443,12 +1457,15 @@ PanoScreenInit(ScreenPtr pScreen, int argc, char **argv)
             (void)tnp_session_ep_send(&pPano->session, TNP_EP_VIDEO,
                                       clear_cmd, (size_t)clen, 2000);
         }
-        (void)tnp_cursor_hide(&pPano->session, 1000);
+        if (pPano->hw_cursor) {
+            (void)tnp_cursor_hide(&pPano->session, 1000);
+        }
 
         tnp_session_set_irq_cb(&pPano->session, PanoOnIrq, pScrn);
         SetNotifyFd(tnp_session_fd(&pPano->session), PanoTnpNotifyFd, X_NOTIFY_READ, pScrn);
 
-        if (pPano->usb_input && (pPano->have_kbd_addr || pPano->have_ptr_addr)) {
+        if (pPano->board_id == TNP_BOARD_G1 &&
+            pPano->usb_input && (pPano->have_kbd_addr || pPano->have_ptr_addr)) {
             int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
             if (fd >= 0) {
                 int fl = fcntl(fd, F_GETFL, 0);
@@ -1479,15 +1496,18 @@ PanoScreenInit(ScreenPtr pScreen, int argc, char **argv)
                            "USB ISP1760 init failed (%s); continuing video-only\n",
                            strerror(errno));
             }
+        } else if (tnp_board_is_g2(pPano->board_id) && pPano->usb_input) {
+            xf86DrvMsg(pScrn->scrnIndex, X_INFO,
+                       "G2 USB HID (EP7) not yet implemented; continuing without USB input\n");
         }
 
         if (pPano->audio_enable && pPano->audio_sock_path[0]) {
             xf86DrvMsg(pScrn->scrnIndex, X_INFO,
-                       "Initializing G1 WM8750BL audio (EP3, %u Hz)...\n",
-                       (unsigned)pPano->audio_rate);
+                       "Initializing %s WM8750BL audio (EP3, %u Hz)...\n",
+                       tnp_board_name(pPano->board_id), (unsigned)pPano->audio_rate);
             pthread_mutex_lock(&pPano->tnp_lock);
-            int arc = tnp_audio_init_g1(&pPano->audio, &pPano->session,
-                                        pPano->audio_rate, 1500);
+            int arc = tnp_audio_init(&pPano->audio, &pPano->session,
+                                     pPano->audio_rate, 1500);
             int aerr = errno;
             pthread_mutex_unlock(&pPano->tnp_lock);
             if (arc == 0) {

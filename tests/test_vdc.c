@@ -197,6 +197,31 @@ static void test_clk_and_presets(void) {
     assert(tnp_video_preset_timing(1920, 1080, &t) && t.pixclk_khz == 148500u);
     assert(tnp_video_preset_timing(1440, 900, &t) && t.hactive == 1440u && t.vactive == 900u);
     assert(!tnp_video_preset_timing(320, 200, &t));
+
+    /* G2 pixel clock PLL (96.0 MHz base, D >= 3) */
+    static const uint32_t targets[] = { 25175u, 40000u, 65000u, 74250u, 108000u, 148500u };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        uint32_t actual = 0u;
+        uint32_t reg = tnp_g2_calc_pixclk(targets[i], &actual);
+        uint32_t m = ((reg >> 6) & 0x3Fu) + 1u;
+        uint32_t d = (reg & 0x3Fu) + 1u;
+        assert(m >= 2u && m <= 64u);
+        assert(d >= 3u && d <= 64u);
+        uint32_t err = (actual >= targets[i]) ? (actual - targets[i]) : (targets[i] - actual);
+        assert(err * 200u <= targets[i]); /* < 0.5% error */
+    }
+    uint32_t act40 = 0u;
+    assert(tnp_g2_calc_pixclk(40000u, &act40) == 0x010Bu && act40 == 40000u);
+
+    /* G2 EDID timing clamp (> 1920x1080 or > 165 MHz -> 1920x1080) */
+    tnp_video_timing_t hi = { .hactive = 2560u, .vactive = 1440u, .pixclk_khz = 240550u };
+    assert(tnp_video_clamp_timing(&hi));
+    assert(hi.hactive == 1920u && hi.vactive == 1080u && hi.pixclk_khz == 148500u);
+    assert(!tnp_video_clamp_timing(&hi));
+
+    assert(tnp_video_preset_timing(1024u, 768u, &t));
+    assert(!tnp_video_clamp_timing(&t));
+    assert(t.hactive == 1024u && t.vactive == 768u);
 }
 
 int main(void) {

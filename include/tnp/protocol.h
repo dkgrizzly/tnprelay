@@ -120,6 +120,15 @@
 #define TNP_CURSOR_HIDE_COORD   0x1FE0u
 #define TNP_MEM_VGA_CRC         0x3022u
 #define TNP_MEM_VGA_CRC_CFG     0x3023u
+#define TNP_MEM_VGA1_CTRL       0x3801u /* G2 Display 1 ctrl */
+
+/* G2 pixel clock PLL (mem[0xa000..0xa002]): ((M - 1) << 6) | (D - 1), f_base = 96.0 MHz */
+#define TNP_MEM_G2_PIXCLK0      0xA000u
+#define TNP_MEM_G2_PIXCLK1      0xA001u
+#define TNP_MEM_G2_PIXCLK_CTRL  0xA002u
+#define TNP_G2_PIXCLK_LOCKED    (1u << 12)
+#define TNP_G2_PIXCLK_BASE_KHZ  96000u
+#define TNP_G2_MAX_PIXCLK_KHZ   165000u
 
 #define TNP_MEM_AUDIO_CTRL      0x4000u
 #define TNP_MEM_AUDIO_CMD       0x4001u
@@ -131,11 +140,27 @@
 #define TNP_MEM_SPI_ADDR        0x5001u
 #define TNP_MEM_SPI_ERASE       0x5002u
 
+/* G2 CH7301C I2C3 controller (V_SPC=E8, V_SPD=D9; single-word EP0 accesses only) */
+#define TNP_MEM_CH7301_CTRL     0x5025u
+#define TNP_MEM_CH7301_CMD      0x5026u
+#define TNP_MEM_CH7301_TXDATA   0x5027u
+#define TNP_MEM_CH7301_RST      0x5029u
+#define TNP_MEM_CH7301_RXDATA   0x502Au
+
+#define TNP_CH7301_CMD_BUSY          (1u << 9)
+#define TNP_CH7301_CMD_DONE          (1u << 10)
+#define TNP_CH7301_CMD_GO            (1u << 11)
+#define TNP_CH7301_CMD_READ          (1u << 12)
+#define TNP_CH7301_CMD_ADDR_SHIFT    13u
+#define TNP_CH7301_CMD_NBYTES_SHIFT  20u
+
 #define TNP_MEM_I2C_ADDR        0x6000u
 #define TNP_MEM_I2C_OFFSET      0x6004u
 #define TNP_MEM_I2C_DATA        0x6008u
 #define TNP_MEM_I2C_CTRL        0x600Cu
 #define TNP_MEM_I2C_STATUS      0x6010u
+#define TNP_MEM_I2C0_MUX_EN     0x6011u
+#define TNP_MEM_I2C1_MUX_EN     0x6025u
 
 #define TNP_MEM_LED_ENABLE      0x8000u
 #define TNP_MEM_LED_PATTERN_BASE 0x8010u
@@ -144,6 +169,8 @@
 /* I2C device addresses */
 #define TNP_I2C_ADDR_EDID       0x00A1A060u
 #define TNP_I2C_ADDR_WOLFSON    0x00340000u
+#define TNP_CH7301_ADDR_DVI     0x76u
+#define TNP_CH7301_ADDR_HDMI    0x75u
 
 /* LED states */
 #define TNP_LED_STATE_STARTUP   0u

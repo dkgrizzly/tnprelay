@@ -341,7 +341,7 @@ static void ensure_g1_audio_init(app_t *app) {
         !app->tnp_open || app->opts.audio_mode == PANO_AUD_MODE_NONE) {
         return;
     }
-    if (tnp_audio_init_g1(&app->audio, &app->tnp, app->opts.audio_rate, 1000) == 0) {
+    if (tnp_audio_init(&app->audio, &app->tnp, app->opts.audio_rate, 1000) == 0) {
         app->audio_active = true;
         if (app->opts.verbose) {
             fprintf(stderr, "panospice: G1 audio initialized at %u Hz\n",
@@ -732,7 +732,7 @@ static void on_display_primary_create(SpiceChannel *ch, gint format,
         (width != (gint)app->disp_w || height != (gint)app->disp_h)) {
         tnp_video_timing_t preset;
         if (tnp_video_preset_timing((uint16_t)width, (uint16_t)height, &preset)) {
-            if (tnp_video_init_g1(&app->tnp, &preset, 2000) == 0) {
+            if (tnp_video_init(&app->tnp, &preset, 2000) == 0) {
                 uint32_t *nfb = (uint32_t *)calloc((size_t)width * (size_t)height, sizeof(uint32_t));
                 if (nfb) {
                     free(app->disp_fb);
@@ -1368,11 +1368,13 @@ static int run_login_prompt(app_t *app) {
         login_ui_set_status(&ui, app->auth_msg, true);
     }
 
-    uint32_t cur[32u * 32u];
-    login_ui_build_cursor_argb32(cur);
-    (void)tnp_cursor_set_argb32(&app->tnp, cur, 32u, 32u, 0, 0, 500);
-    (void)tnp_cursor_move(&app->tnp, ui.cursor_x, ui.cursor_y, 0, 0, 200);
-    app->hw_cursor_active = true;
+    if (!app->opts.no_hw_cursor) {
+        uint32_t cur[32u * 32u];
+        login_ui_build_cursor_argb32(cur);
+        (void)tnp_cursor_set_argb32(&app->tnp, cur, 32u, 32u, 0, 0, 500);
+        (void)tnp_cursor_move(&app->tnp, ui.cursor_x, ui.cursor_y, 0, 0, 200);
+        app->hw_cursor_active = true;
+    }
 
     login_ui_render(&ui, app->disp_fb);
     (void)tnp_vdc_send_rect_xrgb32(&app->tnp, app->disp_fb, app->disp_w,
@@ -1399,7 +1401,9 @@ static int run_login_prompt(app_t *app) {
                                            app->disp_w, app->disp_h,
                                            cx, cy, cw, ch, 500);
         }
-        (void)tnp_cursor_move(&app->tnp, ui.cursor_x, ui.cursor_y, 0, 0, 200);
+        if (app->hw_cursor_active) {
+            (void)tnp_cursor_move(&app->tnp, ui.cursor_x, ui.cursor_y, 0, 0, 200);
+        }
 
         if (lctx.submitted) {
             snprintf(app->cred_user, sizeof(app->cred_user), "%s", ui.username);
@@ -1581,10 +1585,13 @@ static int init_g1_hardware(app_t *app) {
         fprintf(stderr, "panospice: failed to read board ID from %s\n", app->opts.pano_ip);
         return -1;
     }
-    if (board_id != TNP_BOARD_G1) {
-        fprintf(stderr, "panospice: unsupported board ID 0x%08x (only Pano G1 0x%08x is supported)\n",
-                board_id, TNP_BOARD_G1);
+    if (board_id != TNP_BOARD_G1 && !tnp_board_is_g2(board_id)) {
+        fprintf(stderr, "panospice: unsupported board ID 0x%08x\n", board_id);
         return -1;
+    }
+    bool is_g2 = tnp_board_is_g2(board_id);
+    if (is_g2) {
+        app->opts.no_hw_cursor = true;
     }
 
     tnp_session_set_irq_cb(&app->tnp, on_tnp_irq, app);
@@ -1607,6 +1614,11 @@ static int init_g1_hardware(app_t *app) {
         if (tnp_edid_read(&app->tnp, edid, 1500) == 0 && tnp_edid_validate(edid) &&
             tnp_edid_parse_preferred(edid, &app->timing)) {
             have_timing = true;
+            if (is_g2 && tnp_video_clamp_timing(&app->timing) && app->opts.verbose) {
+                fprintf(stderr, "panospice: clamped EDID timing to %ux%u (%.1f MHz) for G2\n",
+                        (unsigned)app->timing.hactive, (unsigned)app->timing.vactive,
+                        (double)app->timing.pixclk_khz / 1000.0);
+            }
         }
         if (!have_timing) {
             (void)tnp_video_preset_timing(1024u, 768u, &app->timing);
@@ -1618,25 +1630,27 @@ static int init_g1_hardware(app_t *app) {
     app->disp_fb = (uint32_t *)calloc((size_t)app->disp_w * (size_t)app->disp_h, sizeof(uint32_t));
     if (!app->disp_fb) return -1;
 
-    if (tnp_ddr_init_g1(&app->tnp, 3000) < 0) {
-        fprintf(stderr, "panospice: G1 LPDDR init failed: %s\n", strerror(errno));
+    if (tnp_ddr_init(&app->tnp, 3000) < 0) {
+        fprintf(stderr, "panospice: memory init failed: %s\n", strerror(errno));
         return -1;
     }
     app->ddr_done = true;
-    if (tnp_video_init_g1(&app->tnp, &app->timing, 3000) < 0) {
-        fprintf(stderr, "panospice: G1 video init failed: %s\n", strerror(errno));
+    if (tnp_video_init(&app->tnp, &app->timing, 3000) < 0) {
+        fprintf(stderr, "panospice: video init failed: %s\n", strerror(errno));
         return -1;
     }
 
     app->cursor_x = (int)app->disp_w / 2;
     app->cursor_y = (int)app->disp_h / 2;
 
-    if (!app->opts.no_usb) {
+    if (!app->opts.no_usb && board_id == TNP_BOARD_G1) {
         if (tnp_usb_init_g1(&app->usb, &app->tnp, 3000) == 0) {
             app->usb_active = true;
         } else if (app->opts.verbose) {
             fprintf(stderr, "panospice: G1 USB init failed: %s\n", strerror(errno));
         }
+    } else if (is_g2 && !app->opts.no_usb) {
+        fprintf(stderr, "panospice: G2 USB HID/redir (EP7) not yet implemented; continuing without USB\n");
     }
     if (app->opts.verbose) {
         fprintf(stderr, "panospice: G1 %s ready (%ux%u, usb=%s)\n",

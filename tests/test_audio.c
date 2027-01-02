@@ -21,6 +21,13 @@ int main(void) {
     assert(tnp_wm8750_sr_reg(8000,  &reg) && reg == 0x027u);
     assert(!tnp_wm8750_sr_reg(96000, &reg));
 
+    /* G2 WM8750BL sample rate mapping (24.0 MHz MCLK -> CLKDIV2 bit 6 set) */
+    assert(tnp_wm8750_sr_reg_g2(48000, &reg) && reg == 0x041u);
+    assert(tnp_wm8750_sr_reg_g2(44100, &reg) && reg == 0x063u);
+    assert(tnp_wm8750_sr_reg_g2(22050, &reg) && reg == 0x077u);
+    assert(tnp_wm8750_sr_reg_g2(8000,  &reg) && reg == 0x067u);
+    assert(!tnp_wm8750_sr_reg_g2(96000, &reg));
+
     /* 3. Volume curve boundary checks */
     assert(tnp_audio_pct_to_dac_vol(0) == 0x00u);
     assert(tnp_audio_pct_to_dac_vol(100) == 0xFFu);

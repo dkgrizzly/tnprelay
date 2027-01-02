@@ -342,7 +342,7 @@ static void switch_g1_timing(app_t *app, const tnp_video_timing_t *t) {
     if (!app->tnp_open || !t) {
         return;
     }
-    if (tnp_video_init_g1(&app->tnp, t, 3000) == 0) {
+    if (tnp_video_init(&app->tnp, t, 3000) == 0) {
         app->timing = *t;
         app->disp_w = t->hactive;
         app->disp_h = t->vactive;
@@ -837,13 +837,15 @@ static int init_hardware(app_t *app) {
         fprintf(stderr, "panovnc: failed reading board identity\n");
         return -1;
     }
-    if (board_id != TNP_BOARD_G1) {
-        fprintf(stderr, "panovnc: board 0x%08x (%s) is not currently supported (G1 only)\n",
+    if (board_id != TNP_BOARD_G1 && !tnp_board_is_g2(board_id)) {
+        fprintf(stderr, "panovnc: board 0x%08x (%s) is not currently supported\n",
                 (unsigned)board_id, tnp_board_name(board_id));
         return -1;
     }
+    bool is_g2 = tnp_board_is_g2(board_id);
     if (app->opts.verbose) {
-        fprintf(stderr, "panovnc: G1 connected at %s:%u (fpga=%s rev=%u.%u)\n",
+        fprintf(stderr, "panovnc: %s connected at %s:%u (fpga=%s rev=%u.%u)\n",
+                tnp_board_name(board_id),
                 app->opts.pano_ip, (unsigned)app->opts.tnp_port,
                 tnp_board_fpga(board_id),
                 (unsigned)(fpga_rev >> 16), (unsigned)(fpga_rev & 0xFFFFu));
@@ -866,7 +868,11 @@ static int init_hardware(app_t *app) {
             tnp_edid_parse_preferred(edid, &app->timing) &&
             app->timing.hactive >= 640u && app->timing.vactive >= 480u) {
             have_timing = true;
-            if (app->opts.verbose) {
+            if (is_g2 && tnp_video_clamp_timing(&app->timing) && app->opts.verbose) {
+                fprintf(stderr, "panovnc: clamped EDID timing to %ux%u (%.1f MHz) for G2\n",
+                        (unsigned)app->timing.hactive, (unsigned)app->timing.vactive,
+                        (double)app->timing.pixclk_khz / 1000.0);
+            } else if (app->opts.verbose) {
                 fprintf(stderr, "panovnc: EDID preferred %ux%u (%.1f MHz)\n",
                         (unsigned)app->timing.hactive, (unsigned)app->timing.vactive,
                         (double)app->timing.pixclk_khz / 1000.0);
@@ -877,9 +883,9 @@ static int init_hardware(app_t *app) {
         (void)tnp_video_preset_timing(1024u, 768u, &app->timing);
     }
 
-    if (tnp_ddr_init_g1(&app->tnp, 3000) < 0 ||
-        tnp_video_init_g1(&app->tnp, &app->timing, 3000) < 0) {
-        fprintf(stderr, "panovnc: G1 DDR/video init failed: %s\n", strerror(errno));
+    if (tnp_ddr_init(&app->tnp, 3000) < 0 ||
+        tnp_video_init(&app->tnp, &app->timing, 3000) < 0) {
+        fprintf(stderr, "panovnc: video init failed: %s\n", strerror(errno));
         return -1;
     }
     app->disp_w = app->timing.hactive;
@@ -887,14 +893,18 @@ static int init_hardware(app_t *app) {
     app->disp_fb = calloc((size_t)app->disp_w * (size_t)app->disp_h, sizeof(uint32_t));
     clear_g1_screen(app);
     (void)tnp_led_set_blue(&app->tnp, TNP_LED_STATE_CONNECTED, 1000);
-    (void)tnp_cursor_hide(&app->tnp, 1000);
+    if (!is_g2) {
+        (void)tnp_cursor_hide(&app->tnp, 1000);
+    }
     tnp_session_set_irq_cb(&app->tnp, on_tnp_irq, app);
 
-    if (!app->opts.no_hw_cursor) {
+    if (!app->opts.no_hw_cursor && !is_g2) {
         app->hw_cursor_active = true;
+    } else if (is_g2) {
+        app->opts.no_hw_cursor = true;
     }
 
-    if (!app->opts.no_usb) {
+    if (!app->opts.no_usb && board_id == TNP_BOARD_G1) {
         if (tnp_usb_init_g1(&app->usb, &app->tnp, 1500) == 0) {
             app->usb_active = true;
             if (app->opts.verbose) {
@@ -905,10 +915,12 @@ static int init_hardware(app_t *app) {
             fprintf(stderr, "panovnc: USB init failed (%s); continuing view-only\n",
                     strerror(errno));
         }
+    } else if (is_g2 && !app->opts.no_usb) {
+        fprintf(stderr, "panovnc: G2 USB HID (EP7) not yet implemented; continuing view-only\n");
     }
 
     if (app->opts.audio_mode != AUDIO_MODE_NONE) {
-        if (tnp_audio_init_g1(&app->audio, &app->tnp, app->opts.audio_rate, 1500) == 0) {
+        if (tnp_audio_init(&app->audio, &app->tnp, app->opts.audio_rate, 1500) == 0) {
             app->audio_active = true;
             if (app->opts.audio_socket && *app->opts.audio_socket) {
                 snprintf(app->audio_sock_path, sizeof(app->audio_sock_path),
@@ -918,11 +930,11 @@ static int init_hardware(app_t *app) {
                          "/tmp/panovnc-%ld-audio.sock", (long)getpid());
             }
             if (app->opts.verbose) {
-                fprintf(stderr, "panovnc: G1 WM8750BL audio ready (%u Hz S8 mono EP3)\n",
-                        (unsigned)app->opts.audio_rate);
+                fprintf(stderr, "panovnc: %s WM8750BL audio ready (%u Hz S8 mono EP3)\n",
+                        tnp_board_name(board_id), (unsigned)app->opts.audio_rate);
             }
         } else {
-            fprintf(stderr, "panovnc: G1 audio init failed (%s); continuing without audio\n",
+            fprintf(stderr, "panovnc: audio init failed (%s); continuing without audio\n",
                     strerror(errno));
         }
     }

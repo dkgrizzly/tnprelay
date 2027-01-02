@@ -44,6 +44,54 @@ uint32_t tnp_lookup_clk_synth(uint32_t freq_mhz) {
     return tnp_calc_clk_synth(freq_mhz);
 }
 
+uint32_t tnp_g2_calc_pixclk(uint32_t target_khz, uint32_t *actual_khz_out) {
+    if (target_khz < 10000u) {
+        target_khz = 10000u;
+    } else if (target_khz > TNP_G2_MAX_PIXCLK_KHZ) {
+        target_khz = TNP_G2_MAX_PIXCLK_KHZ;
+    }
+
+    uint32_t best_m = 5u;
+    uint32_t best_d = 12u;
+    uint32_t best_actual = 40000u;
+    uint32_t best_err = UINT32_MAX;
+
+    /* D >= 3 is required for the G2 PLL to lock; iterate D ascending so ties prefer lower D. */
+    for (uint32_t d = 3u; d <= 64u; d++) {
+        for (uint32_t m = 2u; m <= 64u; m++) {
+            uint32_t actual = (uint32_t)(((uint64_t)TNP_G2_PIXCLK_BASE_KHZ * (uint64_t)m) / (uint64_t)d);
+            uint32_t err = (actual >= target_khz) ? (actual - target_khz) : (target_khz - actual);
+            if (err < best_err) {
+                best_err = err;
+                best_m = m;
+                best_d = d;
+                best_actual = actual;
+                if (err == 0u) {
+                    goto done;
+                }
+            }
+        }
+    }
+
+done:
+    if (actual_khz_out) {
+        *actual_khz_out = best_actual;
+    }
+    return ((best_m - 1u) << 6) | (best_d - 1u);
+}
+
+bool tnp_video_clamp_timing(tnp_video_timing_t *t) {
+    if (!t) {
+        return false;
+    }
+    if (t->hactive <= 1920u && t->vactive <= 1080u &&
+        t->pixclk_khz > 0u && t->pixclk_khz <= TNP_G2_MAX_PIXCLK_KHZ) {
+        return false;
+    }
+    (void)tnp_video_preset_timing(1920u, 1080u, t);
+    return true;
+}
+
 bool tnp_video_preset_timing(uint16_t w, uint16_t h, tnp_video_timing_t *out) {
     if (!out || w < 640u || w > 1920u || h < 480u || h > 1080u) {
         return false;
@@ -206,6 +254,99 @@ int tnp_video_init_g1(tnp_session_t *s, const tnp_video_timing_t *t, int timeout
         return -1;
     }
     return tnp_session_mem_write(s, TNP_MEM_VGA_CTRL, 1u, timeout_ms);
+}
+
+int tnp_video_init_g2(tnp_session_t *s, const tnp_video_timing_t *t, int timeout_ms) {
+    if (!s || !s->connected || !t || t->hactive == 0 || t->vactive == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (t->pixclk_khz == 0u || t->pixclk_khz > TNP_G2_MAX_PIXCLK_KHZ || t->hactive > 2048u) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t board_id = 0;
+    if (tnp_session_cfg_read(s, TNP_CFG_BOARD_ID, &board_id, timeout_ms) < 0) {
+        return -1;
+    }
+    if (!tnp_board_is_g2(board_id)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+
+    if (tnp_session_mem_write(s, TNP_MEM_VGA_CTRL, 0u, timeout_ms) < 0) {
+        return -1;
+    }
+    uint32_t actual_khz = 0u;
+    uint32_t clk_reg = tnp_g2_calc_pixclk(t->pixclk_khz, &actual_khz);
+    if (tnp_session_mem_write(s, TNP_MEM_G2_PIXCLK0, clk_reg, timeout_ms) < 0) {
+        return -1;
+    }
+    for (int i = 0; i < 25; i++) {
+        uint32_t lk = 0u;
+        sleep_ms(10u);
+        if (tnp_session_mem_read(s, TNP_MEM_G2_PIXCLK0, &lk, timeout_ms) == 0 &&
+            (lk & TNP_G2_PIXCLK_LOCKED) != 0u) {
+            break;
+        }
+    }
+    if (tnp_video_set_timing(s, t, timeout_ms) < 0) {
+        return -1;
+    }
+    if (tnp_ch7301_init_g2(s, actual_khz, timeout_ms) < 0) {
+        sleep_ms(50u);
+        if (tnp_ch7301_init_g2(s, actual_khz, timeout_ms) < 0) {
+            return -1;
+        }
+    }
+    if (tnp_session_mem_write(s, TNP_MEM_VDC_CTRL, 0x23u, timeout_ms) < 0) {
+        return -1;
+    }
+    uint8_t dest_cmd[8];
+    int dest_len = tnp_vdc_set_dest(dest_cmd, sizeof(dest_cmd), 0u, 2048u);
+    if (dest_len < 0 || tnp_session_ep_send(s, TNP_EP_VIDEO, dest_cmd, (size_t)dest_len, timeout_ms) < 0) {
+        return -1;
+    }
+    return tnp_session_mem_write(s, TNP_MEM_VGA_CTRL, 1u, timeout_ms);
+}
+
+int tnp_ddr_init(tnp_session_t *s, int timeout_ms) {
+    if (!s || !s->connected) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    uint32_t board_id = 0;
+    if (tnp_session_cfg_read(s, TNP_CFG_BOARD_ID, &board_id, timeout_ms) < 0) {
+        return -1;
+    }
+    if (board_id == TNP_BOARD_G1) {
+        return tnp_ddr_init_g1(s, timeout_ms);
+    }
+    if (tnp_board_is_g2(board_id)) {
+        /* G2 Spartan-6 MCB DDR2 boots initialized and ready. */
+        return 0;
+    }
+    errno = ENOTSUP;
+    return -1;
+}
+
+int tnp_video_init(tnp_session_t *s, const tnp_video_timing_t *t, int timeout_ms) {
+    if (!s || !s->connected || !t || t->hactive == 0 || t->vactive == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t board_id = 0;
+    if (tnp_session_cfg_read(s, TNP_CFG_BOARD_ID, &board_id, timeout_ms) < 0) {
+        return -1;
+    }
+    if (board_id == TNP_BOARD_G1) {
+        return tnp_video_init_g1(s, t, timeout_ms);
+    }
+    if (tnp_board_is_g2(board_id)) {
+        return tnp_video_init_g2(s, t, timeout_ms);
+    }
+    errno = ENOTSUP;
+    return -1;
 }
 
 uint32_t tnp_calc_clk_synth(uint32_t freq_mhz) {
@@ -723,4 +864,156 @@ int tnp_cursor_hide(tnp_session_t *s, int timeout_ms) {
     }
     uint32_t pos = (TNP_CURSOR_HIDE_COORD << 16) | TNP_CURSOR_HIDE_COORD;
     return tnp_session_mem_write(s, TNP_MEM_VGA_CURSOR_POS, pos, timeout_ms);
+}
+
+static int ch7301_wait_done(tnp_session_t *s, int timeout_ms) {
+    sleep_ms(2u);
+    uint64_t wait_ms = (timeout_ms > 250) ? (uint64_t)timeout_ms : 250u;
+    uint64_t deadline = tnp_monotonic_ms() + wait_ms;
+    for (;;) {
+        uint32_t st = 0;
+        if (tnp_session_mem_read(s, TNP_MEM_CH7301_CMD, &st, timeout_ms) < 0) {
+            return -1;
+        }
+        if ((st & TNP_CH7301_CMD_BUSY) == 0u && (st & TNP_CH7301_CMD_DONE) != 0u) {
+            return 0;
+        }
+        if (tnp_monotonic_ms() >= deadline) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        sleep_ms(2u);
+    }
+}
+
+static int ch7301_read_raw(tnp_session_t *s, uint8_t addr7, uint8_t reg,
+                           uint8_t *val, int timeout_ms) {
+    uint32_t cmd = (1u << TNP_CH7301_CMD_NBYTES_SHIFT) |
+                   (((uint32_t)addr7 & 0x7Fu) << TNP_CH7301_CMD_ADDR_SHIFT) |
+                   TNP_CH7301_CMD_READ |
+                   (uint32_t)reg;
+    if (tnp_session_mem_write(s, TNP_MEM_CH7301_CMD, cmd, timeout_ms) < 0 ||
+        tnp_session_mem_write(s, TNP_MEM_CH7301_CMD, cmd | TNP_CH7301_CMD_GO, timeout_ms) < 0 ||
+        ch7301_wait_done(s, timeout_ms) < 0) {
+        return -1;
+    }
+    uint32_t rx = 0;
+    if (tnp_session_mem_read(s, TNP_MEM_CH7301_RXDATA, &rx, timeout_ms) < 0) {
+        return -1;
+    }
+    (void)tnp_session_mem_write(s, TNP_MEM_CH7301_CMD, cmd, timeout_ms);
+    if (val) {
+        *val = (uint8_t)(rx & 0xFFu);
+    }
+    return 0;
+}
+
+int tnp_ch7301_read_g2(tnp_session_t *s, uint8_t addr7, uint8_t reg,
+                       uint8_t *val, int timeout_ms) {
+    if (!s || !s->connected || !val) {
+        return -1;
+    }
+    /* Stock G2 I2C3 single-byte reads carry a 1-read per-chip RAB pointer lag:
+     * read #1 sets RAB=reg, read #2 returns reg's byte in RXDATA[7:0]. */
+    if (ch7301_read_raw(s, addr7, reg, NULL, timeout_ms) < 0) {
+        return -1;
+    }
+    return ch7301_read_raw(s, addr7, reg, val, timeout_ms);
+}
+
+int tnp_ch7301_write_g2(tnp_session_t *s, uint8_t addr7, uint8_t reg,
+                        uint8_t val, int timeout_ms) {
+    if (!s || !s->connected) {
+        return -1;
+    }
+    uint32_t cmd = (1u << TNP_CH7301_CMD_NBYTES_SHIFT) |
+                   (((uint32_t)addr7 & 0x7Fu) << TNP_CH7301_CMD_ADDR_SHIFT) |
+                   (uint32_t)reg;
+    if (tnp_session_mem_write(s, TNP_MEM_CH7301_TXDATA, (uint32_t)val, timeout_ms) < 0 ||
+        tnp_session_mem_write(s, TNP_MEM_CH7301_CMD, cmd, timeout_ms) < 0 ||
+        tnp_session_mem_write(s, TNP_MEM_CH7301_CMD, cmd | TNP_CH7301_CMD_GO, timeout_ms) < 0 ||
+        ch7301_wait_done(s, timeout_ms) < 0) {
+        return -1;
+    }
+    return tnp_session_mem_write(s, TNP_MEM_CH7301_CMD, cmd, timeout_ms);
+}
+
+static int ch7301_wake_one(tnp_session_t *s, uint8_t addr7, bool high_clk,
+                           bool required, int timeout_ms) {
+    uint8_t vid = 0, did = 0;
+    if (tnp_ch7301_read_g2(s, addr7, 0x4Au, &vid, timeout_ms) < 0 ||
+        tnp_ch7301_read_g2(s, addr7, 0x4Bu, &did, timeout_ms) < 0) {
+        return -1;
+    }
+    if (vid != 0x95u || did != 0x17u) {
+        if (!required) {
+            return 0;
+        }
+        errno = ENODEV;
+        return -1;
+    }
+
+    const struct {
+        uint8_t reg;
+        uint8_t val;
+    } seq[] = {
+        { 0x49u, 0xC0u },
+        { 0x21u, 0x09u },
+        { 0x33u, high_clk ? 0x06u : 0x08u },
+        { 0x34u, high_clk ? 0x26u : 0x16u },
+        { 0x36u, high_clk ? 0xA0u : 0x60u },
+        { 0x1Cu, 0x00u },
+        { 0x1Du, 0x47u },
+        { 0x1Fu, 0x80u },
+        { 0x48u, 0x18u },
+    };
+    for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+        if (tnp_ch7301_write_g2(s, addr7, seq[i].reg, seq[i].val, timeout_ms) < 0) {
+            return -1;
+        }
+    }
+
+    uint8_t rb_pm = 0, rb_tp = 0;
+    if (tnp_ch7301_read_g2(s, addr7, 0x49u, &rb_pm, timeout_ms) < 0 ||
+        tnp_ch7301_read_g2(s, addr7, 0x48u, &rb_tp, timeout_ms) < 0) {
+        return -1;
+    }
+    if (rb_pm != 0xC0u || rb_tp != 0x18u) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+int tnp_ch7301_init_g2(tnp_session_t *s, uint32_t pixclk_khz, int timeout_ms) {
+    if (!s || !s->connected) {
+        return -1;
+    }
+    uint32_t board_id = 0;
+    if (tnp_session_cfg_read(s, TNP_CFG_BOARD_ID, &board_id, timeout_ms) < 0) {
+        return -1;
+    }
+    if (!tnp_board_is_g2(board_id)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+
+    /* Shared V_SPC/V_SPD pinmux requires 0x6011==0 and 0x6025==0 for 0x5026 controller access. */
+    uint32_t m0 = 0, m1 = 0;
+    if (tnp_session_mem_read(s, TNP_MEM_I2C0_MUX_EN, &m0, timeout_ms) < 0 ||
+        tnp_session_mem_read(s, TNP_MEM_I2C1_MUX_EN, &m1, timeout_ms) < 0) {
+        return -1;
+    }
+    if (m0 != 0u && tnp_session_mem_write(s, TNP_MEM_I2C0_MUX_EN, 0u, timeout_ms) < 0) {
+        return -1;
+    }
+    if (m1 != 0u && tnp_session_mem_write(s, TNP_MEM_I2C1_MUX_EN, 0u, timeout_ms) < 0) {
+        return -1;
+    }
+
+    bool high_clk = (pixclk_khz >= 65000u);
+    if (ch7301_wake_one(s, TNP_CH7301_ADDR_DVI, high_clk, true, timeout_ms) < 0) {
+        return -1;
+    }
+    return ch7301_wake_one(s, TNP_CH7301_ADDR_HDMI, high_clk, false, timeout_ms);
 }

@@ -225,12 +225,13 @@ static int connect_g1(app_t *app) {
         close_g1(app, false);
         return -1;
     }
-    if (app->board_id != TNP_BOARD_G1) {
-        fprintf(stderr, "panochooser: board 0x%08x (%s) not supported (G1 only)\n",
+    if (app->board_id != TNP_BOARD_G1 && !tnp_board_is_g2(app->board_id)) {
+        fprintf(stderr, "panochooser: board 0x%08x (%s) not supported\n",
                 (unsigned)app->board_id, tnp_board_name(app->board_id));
         close_g1(app, false);
         return -1;
     }
+    bool is_g2 = tnp_board_is_g2(app->board_id);
 
     if (!app->mac_str[0]) {
         if (app->opts.mac && *app->opts.mac) {
@@ -265,14 +266,17 @@ static int connect_g1(app_t *app) {
                 tnp_edid_parse_preferred(edid, &app->timing) &&
                 app->timing.hactive >= 640u && app->timing.vactive >= 480u) {
                 have_timing = true;
+                if (is_g2) {
+                    (void)tnp_video_clamp_timing(&app->timing);
+                }
             }
         }
         if (!have_timing) {
             (void)tnp_video_preset_timing(1024u, 768u, &app->timing);
         }
-        if (tnp_ddr_init_g1(&app->tnp, 3000) < 0 ||
-            tnp_video_init_g1(&app->tnp, &app->timing, 3000) < 0) {
-            fprintf(stderr, "panochooser: G1 DDR/video init failed\n");
+        if (tnp_ddr_init(&app->tnp, 3000) < 0 ||
+            tnp_video_init(&app->tnp, &app->timing, 3000) < 0) {
+            fprintf(stderr, "panochooser: DDR/video init failed\n");
             close_g1(app, false);
             return -1;
         }
@@ -283,18 +287,29 @@ static int connect_g1(app_t *app) {
         app->ddr_done = true;
     } else {
         /* Re-arm video after returning from a child relay or screensaver */
-        (void)tnp_video_init_g1(&app->tnp, &app->timing, 3000);
+        if (tnp_video_init(&app->tnp, &app->timing, 3000) < 0) {
+            fprintf(stderr, "panochooser: video re-init failed\n");
+            close_g1(app, false);
+            return -1;
+        }
     }
 
     tnp_session_set_irq_cb(&app->tnp, on_tnp_irq, app);
     (void)tnp_led_set_blue(&app->tnp, TNP_LED_STATE_CONNECTED, 500);
+    if (is_g2) {
+        app->opts.no_hw_cursor = true;
+    }
     app->hw_cursor_active = !app->opts.no_hw_cursor;
     app->irq_exit = false;
 
-    if (tnp_usb_init_g1(&app->usb, &app->tnp, 1500) == 0) {
-        app->usb_active = true;
+    if (app->board_id == TNP_BOARD_G1) {
+        if (tnp_usb_init_g1(&app->usb, &app->tnp, 1500) == 0) {
+            app->usb_active = true;
+        } else {
+            fprintf(stderr, "panochooser: warning: USB init failed (%s)\n", strerror(errno));
+        }
     } else {
-        fprintf(stderr, "panochooser: warning: USB init failed (%s)\n", strerror(errno));
+        fprintf(stderr, "panochooser: G2 USB HID (EP7) not yet implemented; continuing without USB\n");
     }
 
     if (app->opts.verbose) {
@@ -304,6 +319,16 @@ static int connect_g1(app_t *app) {
                 app->usb_active ? 1 : 0);
     }
     return 0;
+}
+
+static int reconnect_g1(app_t *app) {
+    for (int attempt = 0; attempt < 10 && !g_stop; attempt++) {
+        if (connect_g1(app) == 0) {
+            return 0;
+        }
+        sleep_ms(250u);
+    }
+    return -1;
 }
 
 static void render_and_flush(app_t *app, const chooser_ui_t *ui, bool full) {
@@ -446,7 +471,8 @@ static void reload_config(app_t *app, chooser_ui_t *ui) {
     char err[256];
     if (chooser_cfg_load(&fresh, app->opts.config_path, err, sizeof(err)) < 0) {
         fprintf(stderr, "panochooser: config reload failed: %s\n", err);
-        chooser_ui_set_status(ui, "Config reload failed", true);
+        chooser_ui_set_status_timed(ui, "Config reload failed", true,
+                                    tnp_monotonic_ms(), CHOOSER_STATUS_TIMEOUT_MS);
         return;
     }
     for (size_t i = 0u; i < app->cli_count; i++) {
@@ -457,7 +483,8 @@ static void reload_config(app_t *app, chooser_ui_t *ui) {
     chooser_cfg_free(&app->cfg);
     app->cfg = fresh;
     chooser_ui_set_entries(ui, app->cfg.entries, app->cfg.count);
-    chooser_ui_set_status(ui, "Config reloaded", false);
+    chooser_ui_set_status_timed(ui, "Config reloaded", false,
+                                tnp_monotonic_ms(), CHOOSER_STATUS_TIMEOUT_MS);
 }
 
 static void run_monitor_sleep(app_t *app, chooser_ui_t *ui, uint64_t start_ms) {
@@ -493,6 +520,7 @@ static void run_monitor_sleep(app_t *app, chooser_ui_t *ui, uint64_t start_ms) {
             }
             (void)tnp_session_mem_write(&app->tnp, TNP_MEM_VGA_CTRL, 1u, 500);
             app->blanked = false;
+            (void)chooser_ui_tick(ui, tnp_monotonic_ms());
             render_and_flush(app, ui, true);
             show_cursor(app, ui);
             return;
@@ -666,6 +694,9 @@ int main(int argc, char **argv) {
 
     while (!g_stop && !app.irq_exit) {
         uint64_t now = tnp_monotonic_ms();
+        if (chooser_ui_tick(&ui, now)) {
+            render_and_flush(&app, &ui, false);
+        }
         if (app.opts.duration_sec > 0 &&
             (now - start_ms) >= (uint64_t)app.opts.duration_sec * 1000u) {
             break;
@@ -737,10 +768,11 @@ int main(int argc, char **argv) {
                     if (spid > 0) kill_child_wait(spid);
                 }
                 if (g_stop) break;
-                if (connect_g1(&app) < 0) break;
+                if (reconnect_g1(&app) < 0) break;
                 if (enter_blank) {
                     run_monitor_sleep(&app, &ui, start_ms);
                 } else {
+                    (void)chooser_ui_tick(&ui, tnp_monotonic_ms());
                     render_and_flush(&app, &ui, true);
                     show_cursor(&app, &ui);
                 }
@@ -786,28 +818,45 @@ int main(int argc, char **argv) {
             close_g1(&app, false);
             pid_t cpid = spawn_cmd(&app, sel->command);
             int child_status = -1;
+            bool reaped = false;
             if (cpid > 0) {
-                bool sent_term = false;
                 for (;;) {
                     pid_t r = waitpid(cpid, &child_status, WNOHANG);
-                    if (r == cpid || r < 0) break;
-                    if (g_stop && !sent_term) {
-                        (void)kill(cpid, SIGTERM);
-                        sent_term = true;
+                    if (r == cpid) {
+                        reaped = true;
+                        break;
+                    }
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (g_stop) {
+                        kill_child_wait(cpid);
+                        break;
                     }
                     sleep_ms(25u);
                 }
             }
             if (g_stop) break;
-            if (connect_g1(&app) < 0) break;
-            if (cpid < 0 || (WIFEXITED(child_status) && WEXITSTATUS(child_status) != 0)) {
-                chooser_ui_set_status(&ui, "Session exited with error", true);
+            if (reconnect_g1(&app) < 0) break;
+            chooser_ui_reset_interaction(&ui);
+            bool clean_exit = (cpid > 0 && reaped &&
+                               WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+            uint64_t ret_now = tnp_monotonic_ms();
+            if (clean_exit) {
+                chooser_ui_set_status_timed(&ui, "session ended", false,
+                                            ret_now, CHOOSER_STATUS_TIMEOUT_MS);
             } else {
-                chooser_ui_set_status(&ui, "", false);
+                chooser_ui_set_status_timed(&ui, "session failed", true,
+                                            ret_now, CHOOSER_STATUS_TIMEOUT_MS);
+            }
+            if (app.opts.verbose) {
+                fprintf(stderr, "panochooser: '%s' returned (%s)\n",
+                        sel->label, clean_exit ? "session ended" : "session failed");
             }
             render_and_flush(&app, &ui, true);
             show_cursor(&app, &ui);
-            idle_start_ms = tnp_monotonic_ms();
+            idle_start_ms = ret_now;
         }
 
         sleep_ms(4u);

@@ -10,11 +10,11 @@ For protocol details, supported features, and all command flags, see [`docs/FEAT
 | --- | --- | --- | --- | --- |
 | Pano G1 | `0x00050000` | `XC3S1600E` | **Full** | Video, cursor, USB HID, audio, USB redirection, and all four relays work. |
 | Pano G1+ | `0x10010001` | `XC6SLX100` | Untested | No test unit is available. The code guards G1 hardware access to `0x00050000`. |
-| Pano G2 Rev B | `0x08010000` | `XC6SLX150` | Partial | Discovery, EP0 reads, EDID, and LEDs work. No DVI output or USB yet. |
+| Pano G2 Rev B | `0x08010000` | `XC6SLX150` | Partial | Video, audio, discovery, EDID, and LEDs work. USB HID and hardware cursor need more work. |
 | Pano G2 Rev C | `0x08010002` | `XC6SLX100` | Untested | Same G2 family as Rev B. No test unit is available. |
 | Fujitsu DZ22-2 | `0x08011000` | `XC6SLX150` | Untested | Same G2 family as Rev B. No test unit is available. |
 
-Only the Pano G1 has full relay support today. Stock G2 hardware keeps its Chrontel CH7301C DVI transmitters in reset. The host must set the DVI reset line and configure the transmitters over I2C. G2 USB hardware also differs from G1. Full G2 support is blocked on two items. We must obtain the original Pano OVA, or we must find how to activate the DVI reset line on G2.
+Pano G1 has full relay support today. Pano G2 Rev B supports DVI0 video and WM8750BL audio. Relays clamp G2 EDID modes to 1920x1080 and 165 MHz. Relays use a software cursor on G2. G2 USB uses a pure-RTL USB3300 ULPI controller on Endpoint 7. All relays guard G1 ISP1760 USB commands from G2 clients. Full G2 USB host support requires more reverse work on Endpoint 7.
 
 ## Build Prerequisites
 
